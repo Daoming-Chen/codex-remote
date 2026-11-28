@@ -121,7 +121,7 @@ function SpeedMenu(props: SpeedMenuProps) {
       onKeyDown={e => { if (submenu && ['ArrowRight', 'ArrowDown', 'Enter', ' '].includes(e.key)) {
         e.preventDefault(); e.stopPropagation(); open(true);
       } }}>
-      <span class="speed-trigger-content"><svg aria-hidden="true"><use href={'/icons.svg#' + props.iconFor(isFast(selected) ? 'priority' : selected.id)} /></svg></span>
+      <span class="speed-trigger-content"><Icon name={props.iconFor(selected.id)} /></span>
     </button>
     {submenu && !props.unavailable && <Flyout ref={(node: HTMLElement | null) => {menu.current=node}} class="speed-flyout" popover={nativePopover ? 'auto' : undefined} aria-label="速度"
       onPointerEnter={cancelHover} onPointerLeave={leave}
@@ -153,7 +153,7 @@ function SpeedMenu(props: SpeedMenuProps) {
           aria-label={tier.name} aria-checked={tier === selected} aria-description={tier.description}
           onClick={() => { dismissSpeedMenu(menu.current); props.select(tier.id) }}>
           <span class="speed-option-label">{tier.name}{tier.description && <span class="model-default-description">{tier.description}</span>}</span>
-          {tier === selected && <svg aria-hidden="true"><use href="/icons.svg#check" /></svg>}
+          {tier === selected && <Icon name="check" />}
         </button>)}
       </div>
     </Flyout>}
@@ -165,3 +165,4 @@ export function renderSpeedMenu(header: HTMLElement, props: SpeedMenuProps) {
   header.append(mount);
   render(<SpeedMenu {...props} />, mount);
 }
+import { Icon } from '../Icon.js';

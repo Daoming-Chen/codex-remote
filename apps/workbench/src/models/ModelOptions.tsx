@@ -28,7 +28,7 @@ function Option({ option, command }: {option: ModelOption; command: boolean}) {
     <span class="model-option-label"><span class="model-option-name" title={option.name}>{option.name}</span>
       {subtitle && <span class="model-default-description">{subtitle}</span>}
     </span>
-    {option.checked && !command && <svg aria-hidden="true"><use href="/icons.svg#check" /></svg>}
+    {option.checked && !command && <Icon name="check" />}
     {option.tier && <small class="recent-tier">{option.tier}</small>}
   </button>;
 }
@@ -38,3 +38,4 @@ export function renderModelOptions(panel: HTMLElement, options: ModelOption[], c
 export function clearModelOptions(panel: HTMLElement) {
   render(null, panel);
 }
+import { Icon } from '../Icon.js';

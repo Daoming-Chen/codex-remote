@@ -7,6 +7,15 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const browserTarget = 'chrome83';
+const sprite = await readFile(resolve(root, 'apps/workbench/public/icons.svg'), 'utf8');
+const icons = Object.create(null);
+for (const [, attributes, content] of sprite.matchAll(/<symbol\b([^>]*)>([\s\S]*?)<\/symbol>/g)) {
+  const id = attributes.match(/\bid\s*=\s*(['"])(.*?)\1/)?.[2];
+  const viewBox = attributes.match(/\bviewBox\s*=\s*(['"])(.*?)\1/)?.[2];
+  if (!id || !viewBox || icons[id]) throw new Error('Invalid or duplicate SVG symbol: ' + attributes);
+  icons[id] = {viewBox, content: content.trim().replace(/>\s+</g, '><')};
+}
+if (!Object.keys(icons).length) throw new Error('No SVG symbols found');
 for (const source of ['apps/workbench/public', 'apps/host', 'apps/receiver/windows']) {
   for (const entry of await readdir(resolve(root, source), { withFileTypes: true })) {
     if (entry.isFile()) await copyFile(resolve(root, source, entry.name), resolve(root, 'web', entry.name));
@@ -62,7 +71,12 @@ const components = await build({
   bundle: true, write: false, minify: true, target: browserTarget,
   banner: {js: '/*! core-js\n' + await readFile(resolve(root, 'node_modules/core-js/LICENSE'), 'utf8') + '*/'},
   jsx: 'automatic', jsxImportSource: 'preact', globalName: 'WorkbenchComponents',
+  define: {INLINE_ICONS: JSON.stringify(icons)},
 });
+const wordmark = icons['codex-wordmark'];
+const index = resolve(root, 'web/index.html');
+await writeFile(index, (await readFile(index, 'utf8')).replace('<!-- CODEX_WORDMARK -->',
+  () => `<svg viewBox="${wordmark.viewBox}" aria-hidden="true" data-icon-name="codex-wordmark">${wordmark.content}</svg>`));
 const chat = resolve(root, 'web/chat.js');
 await writeFile(chat, "'use strict';\n" + components.outputFiles[0].text + '\n' + await readFile(chat, 'utf8'));
 const directory = await build({

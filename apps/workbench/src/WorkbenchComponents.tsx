@@ -1,5 +1,7 @@
 import './compat/webview.js';
 import { render } from 'preact';
+import { Icon } from './Icon.js';
+export { createIcon } from './Icon.js';
 export { isRemoteDevice } from '../../../packages/protocol/devices.js';
 export { renderAttachments } from './AttachmentTray.js';
 export { hostBrowserAddress, mountHostBrowser } from './HostBrowser.js';
@@ -9,7 +11,7 @@ export function renderPanelToggle(container: HTMLElement, home: boolean, pressed
   const label = home ? '切换侧面板' : pressed ? '隐藏标签页' : '显示标签页';
   render(<button class="icon" type="button" aria-label={label} title={label}
     aria-controls="workbench" aria-pressed={pressed} onClick={toggle}>
-    <svg aria-hidden="true" style={{ transform: 'scaleX(-1)' }}><use href="/icons.svg#panel-left" /></svg>
+    <Icon name="panel-left" style={{ transform: 'scaleX(-1)' }} />
   </button>, container);
 }
 

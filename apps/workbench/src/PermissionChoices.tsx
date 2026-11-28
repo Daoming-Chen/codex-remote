@@ -47,9 +47,9 @@ function PermissionChoices(props: PermissionProps) {
       return <button key={mode} type="button" class={'modal-row permission-option ' + (mode === 'danger-full-access' ? 'permission-full' : '')}
         aria-label={name} aria-description={description} disabled={disabled}
         aria-pressed={checked} onClick={() => props.select(mode)}>
-        <svg aria-hidden="true"><use href={'/icons.svg#' + permissionIcon(mode)} /></svg>
+        <Icon name={permissionIcon(mode)} />
         <span class="permission-text">{name}<span>{description}</span></span>
-        {checked && <svg class="permission-check" aria-hidden="true"><use href="/icons.svg#check" /></svg>}
+        {checked && <Icon class="permission-check" name="check" />}
       </button>;
     })}
   </>;
@@ -60,3 +60,4 @@ export function renderPermissionChoices(container: HTMLElement, props: Permissio
   container.append(mount);
   render(<PermissionChoices {...props} />, mount);
 }
+import { Icon } from './Icon.js';

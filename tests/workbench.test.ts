@@ -14,6 +14,74 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Route } from 'playwright-core';
 
+test('mobile chat confines wide history and preserves local horizontal scrolling',async()=>{
+  const browser=await chromium.launch(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'});
+  try{
+    const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:'block'});
+    const assets=fileURLToPath(new URL('../web/',import.meta.url));
+    const origin='http://localhost:49026',scope='d'.repeat(64),base='/devices/'+scope;
+    const thread='00000000-0000-4000-8000-000000000096',turn='wide-turn',cwd='/project';
+    const token='unbroken'.repeat(70),longPath='/project/'+token+'.ts';
+    const columns=Array.from({length:14},(_,i)=>'Column '+(i+1));
+    const table=[columns,columns.map(()=>'---'),columns.map(()=>'Value')].map(c=>'| '+c.join(' | ')+' |').join('\n');
+    const fence='\x60'.repeat(3);
+    const messages=[
+      {role:'user',turn,text:token},
+      {role:'activity',turn,items:[{id:'wide-command',type:'commandExecution',command:'cat '+longPath,output:longPath,status:'completed'}]},
+      {role:'assistant',turn,turnDurationMs:1200,text:'宽内容回归\n\n'+
+        '\x60'+longPath+'\x60\n\n<https://example.test/'+token+'>\n\n'+
+        fence+'text\n'+longPath+'\n'+fence+'\n\n'+table}
+    ];
+    const record={id:'wide-dispatch',chainId:'wide-dispatch',objective:longPath,status:'waiting_approval',
+      createdAt:1700000000000,from:{agent:'codex',cwd,sessionId:thread},to:{agent:'antigravity',cwd},
+      approval:{title:'确认长路径',detail:longPath,canAnswer:false}};
+    await page.addInitScript(({scope,thread,cwd,messages})=>{
+      const chat={id:thread,thread,cwd,title:'宽内容回归',draft:'',files:[],messages};
+      localStorage.setItem('receiver:'+scope+':tim-ser-chats-v2',JSON.stringify({active:chat.id,chats:[chat]}))
+    },{scope,thread,cwd,messages});
+    await page.route(origin+'/**',async route=>{
+      const path=new URL(route.request().url()).pathname;
+      if(path===base+'/')return route.fulfill({contentType:'text/html',body:renderWorkbenchPage(await readFile(join(assets,'index.html'),'utf8'),
+        {deviceName:'主机',scope,version:'0123456789abcdef',dictationEngine:'browser'})});
+      if(path.endsWith('/orchestrator/list'))return route.fulfill({json:{records:[record]}});
+      if(path.endsWith('/threads')&&route.request().postDataJSON()?.thread===thread)
+        return route.fulfill({json:{thread,cwd,messages}});
+      if(path.includes('/api/'))return route.fulfill({json:{items:[],projects:[],models:[]}});
+      return route.fulfill({path:join(assets,path)});
+    });
+    await page.goto(origin+base+'/');
+    const scroller=page.locator('#scroller'),transcript=page.locator('#messages');
+    const disclosure=transcript.locator('.turn-toggle');
+    await disclosure.waitFor();
+    const card=page.locator('#dispatch-cards .dispatch-card');
+    await card.getByText('确认长路径',{exact:true}).waitFor();
+    async function assertViewportLocked(){
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+      const dimensions=await scroller.evaluate(el=>{
+        el.scrollLeft=100;
+        return {overflowX:getComputedStyle(el).overflowX,scrollLeft:el.scrollLeft,
+          fits:el.scrollWidth<=el.clientWidth};
+      });
+      assert.deepEqual(dimensions,{overflowX:'hidden',scrollLeft:0,fits:true});
+    }
+    await assertViewportLocked();
+    assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
+    await disclosure.click();
+    await transcript.locator('.timeline summary').click();
+    assert.equal(await transcript.locator('.command-output').innerText(),longPath);
+    const cardOutput=card.locator('pre');
+    assert(await cardOutput.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    for(const selector of ['.code-block pre','.answer table']){
+      const scroll=await transcript.locator(selector).evaluate(el=>{
+        el.scrollLeft=el.scrollWidth;
+        return {overflowX:getComputedStyle(el).overflowX,scrolls:el.scrollWidth>el.clientWidth&&el.scrollLeft>0};
+      });
+      assert.deepEqual(scroll,{overflowX:'auto',scrolls:true},selector);
+    }
+    await assertViewportLocked();
+  }finally{await browser.close()}
+});
+
 test('tablet opens independent Codex and Antigravity sessions in parallel',async()=>{
   const browser=await chromium.launch(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'});
   try{
@@ -22,7 +90,10 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     const assets=fileURLToPath(new URL('../web/',import.meta.url));
     const origin='http://localhost:49026',scope='b'.repeat(64),base='/devices/'+scope;
     const codex={thread:'00000000-0000-4000-8000-000000000029',cwd:'/project',title:'Existing Codex task',updated:1700000000};
-    let codexJob='',codexReads=0,agyJob='',agyFinished=false,followUp='',followUpAttached=false,forks=0;
+    let codexJob='',codexReads=0,codexFinished=false,agyJob='',agyFinished=false,followUp='',followUpAttached=false,forks=0;
+    let extraJob='',extraStatus='running';
+    let readState:{revision:string,firstUnread:{turnId:string}|null}={revision:'unread',firstUnread:{turnId:'previous-turn'}};
+    let readUpdates=0;
     let approval:unknown;
     await page.addInitScript(scope=>{
       const chat={id:'main',harness:'antigravity',agySession:'main-agy',title:'Main Antigravity task',cwd:'/project',
@@ -35,7 +106,14 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
         {deviceName:'主机',scope,version:'0123456789abcdef',dictationEngine:'browser'})});
       if(path.endsWith('/antigravity/availability'))return route.fulfill({json:{available:true}});
       if(path.endsWith('/antigravity/workspaces'))return route.fulfill({json:[{path:'/project'}]});
-      if(path.endsWith('/antigravity/history'))return route.fulfill({json:{messages:[{role:'assistant',text:'Antigravity main history'}]}});
+      if(path.endsWith('/antigravity/history')){
+        if(route.request().postDataJSON().session==='parallel-agy'&&extraStatus==='stopped')
+          return route.fulfill({json:{messages:[
+            {role:'assistant',text:'Reloaded Antigravity history'},
+            {role:'user',text:'Stop this turn'},{role:'assistant',text:'Extra turn reply'}
+          ]}});
+        return route.fulfill({json:{messages:[{role:'assistant',text:'Antigravity main history'}]}})
+      }
       if(path.endsWith('/antigravity/session'))return route.fulfill({json:{sessionId:'parallel-agy'}});
       if(path.endsWith('/antigravity/options'))return route.fulfill({json:{
         modes:{currentModeId:'ask',availableModes:[{id:'ask',name:'审批操作'}]},
@@ -50,21 +128,37 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
           else{assert.equal(sent.id,followUp);followUpAttached=true}
           return route.fulfill({json:{id:sent.id,queued:sent.queue}})
         }
+        if(sent.prompt==='Fail this turn'||sent.prompt==='Stop this turn'){
+          extraJob=sent.id;extraStatus='running';
+          return route.fulfill({json:{id:extraJob}})
+        }
         assert.equal(sent.prompt,'Draft preserved');agyJob=sent.id;
         return route.fulfill({json:{id:agyJob}})
       }
       if(path.endsWith('/antigravity/status')){
-        if(route.request().postDataJSON().id===followUp)return route.fulfill({json:{session:'parallel-agy',status:'done',text:'Split follow-up reply'}});
+        const {id}=route.request().postDataJSON();
+        if(id===followUp)return route.fulfill({json:{session:'parallel-agy',status:'done',text:'Split follow-up reply'}});
+        if(id===extraJob)return route.fulfill({json:{session:'parallel-agy',status:extraStatus,text:'Extra turn reply',error:'Agent failed'}});
         return route.fulfill({json:{
           session:'parallel-agy',status:agyFinished?'done':'running',text:agyFinished?'Antigravity final reply':'Antigravity partial reply'
         }})
       }
+      if(path.endsWith('/antigravity/stop')){
+        assert.equal(route.request().postDataJSON().id,extraJob);extraStatus='stopped';
+        return route.fulfill({json:{ok:true}})
+      }
       if(path.endsWith('/threads')){
         const sent=route.request().postDataJSON();
-        if(sent.thread)return route.fulfill({json:{...codex,messages:[
+        if(sent.thread)return route.fulfill({json:{...codex,readState,messages:[
           {role:'assistant',text:'Existing Codex history'},...(approval?[{role:'assistant',text:'Codex final reply',turn:'codex-turn'}]:[])
         ]}});
-        return route.fulfill({json:{items:[codex],projects:[{id:'project-id',name:'Project',roots:['/project']}]}})
+        return route.fulfill({json:{items:[{...codex,readState}],projects:[{id:'project-id',name:'Project',roots:['/project']}]}})
+      }
+      if(path.endsWith('/read-state')){
+        assert.deepEqual(route.request().postDataJSON(),{thread:codex.thread,revision:'unread',operation:'read'});
+        readUpdates++;
+        readState={revision:'read',firstUnread:null};
+        return route.fulfill({json:{readState}})
       }
       if(path.endsWith('/thread-fork')){forks++;return route.fulfill({status:500,json:{error:'Workspace sessions must use standalone turns'}})}
       if(path.endsWith('/api/turn')){
@@ -73,7 +167,7 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
         return route.fulfill({json:{id:codexJob}})
       }
       if(codexJob&&path.includes('/api/turn/'+codexJob)){
-        const status=approval?'done':++codexReads===1?'running':'waiting';
+        const status=approval?(codexFinished?'done':'running'):++codexReads===1?'running':'waiting';
         const snapshot={id:codexJob,thread:codex.thread,turn:'codex-turn',status,
           progress:{message:'Codex partial reply',started:true},answer:'Codex final reply',
           inputRequests:{review:[{id:'decision',question:'Approve Codex step?',commandReview:{command:'git status'},options:[{label:'允许一次'}]}]}};
@@ -90,13 +184,14 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     await main.getByText('Antigravity main history').waitFor();
     const remoteRow=page.locator('.history-row').filter({hasText:codex.title});
     const session=remoteRow.getByRole('button',{name:/Existing Codex task/});
-    await session.waitFor();
+    await session.locator('.sidebar-session-dot[data-status=unread]').waitFor();
     assert.equal(await remoteRow.getByRole('button').count(),1);
     await session.click({button:'right'});
     await dialog.getByRole('button',{name:'在右侧面板打开'}).waitFor();
     await page.keyboard.press('Escape');
     await session.press('Shift+F10');
     await dialog.getByRole('button',{name:'在右侧面板打开'}).waitFor();
+    assert.equal(await dialog.locator('.sidebar-menu-status').innerText(),'已完成，未读');
     await page.keyboard.press('Escape');
     const bounds=await session.boundingBox();
     assert(bounds);
@@ -108,15 +203,23 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     await cdp.detach();
     await dialog.getByRole('button',{name:'在右侧面板打开'}).click();
     await split.getByText('Existing Codex history').waitFor();
+    const codexTab=page.locator('#work-tabs .work-tab').filter({hasText:codex.title});
+    await codexTab.locator('.switcher-dot[data-status=done]').waitFor();
+    await session.locator('.sidebar-session-dot[data-status=done]').waitFor();
+    assert.equal(readUpdates,1);
     assert(await main.getByText('Antigravity main history').isVisible());
     assert((await split.boundingBox())!.x>(await main.boundingBox())!.x);
     await split.locator('textarea').fill('Continue Codex');
     await split.getByRole('button',{name:'发送',exact:true}).click();
     await split.getByText('Codex partial reply').waitFor();
+    await codexTab.locator('.switcher-dot[data-status=waiting]').waitFor();
     await split.getByRole('radio',{name:'允许一次'}).check();
     assert.equal(await page.locator('#pending-questions').getByText('Approve Codex step?').count(),0);
     assert(await page.locator('#workspace-switcher').isHidden());
     await split.getByRole('button',{name:'提交审批决定'}).click();
+    await codexTab.locator('.switcher-dot[data-status=running]').waitFor();
+    await session.locator('.sidebar-session-dot[data-status=running]').waitFor();
+    codexFinished=true;
     await split.getByText('Codex final reply').waitFor();
     assert.deepEqual(approval,{turn:'codex-turn',token:'review',answers:{decision:{answers:['允许一次']}}});
 
@@ -152,6 +255,27 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     await split.getByText('Antigravity final reply').waitFor();
     await split.getByText('Split follow-up reply').waitFor();
     assert(await queue.isHidden());assert(followUpAttached);
+    const agyTab=page.locator('#work-tabs .work-tab').filter({hasText:'Draft preserved'});
+    const agySession=page.locator('.history-row').getByRole('button',{name:/Draft preserved.*Antigravity/});
+    await agyTab.locator('.switcher-dot[data-status=done]').waitFor();
+    await field.fill('Fail this turn');
+    await split.getByRole('button',{name:'发送',exact:true}).click();
+    await agyTab.locator('.switcher-dot[data-status=running]').waitFor();
+    extraStatus='error';
+    await agyTab.locator('.switcher-dot[data-status=failed]').waitFor();
+    await agySession.locator('.sidebar-session-dot[data-status=failed]').waitFor();
+    assert.match(await agyTab.getAttribute('aria-label')||'',/执行失败$/);
+    await field.fill('Stop this turn');
+    await split.getByRole('button',{name:'发送',exact:true}).click();
+    await agyTab.locator('.switcher-dot[data-status=running]').waitFor();
+    await split.getByRole('button',{name:'停止',exact:true}).click();
+    await agyTab.locator('.switcher-dot[data-status=stopped]').waitFor();
+    await agySession.locator('.sidebar-session-dot[data-status=stopped]').waitFor();
+    assert.match(await agyTab.getAttribute('aria-label')||'',/已停止$/);
+    await codexTab.click();
+    await agyTab.click();
+    await split.getByText('Reloaded Antigravity history').waitFor();
+    await agyTab.locator('.switcher-dot[data-status=stopped]').waitFor();
     await page.locator('#work-tabs .work-tab').filter({hasText:codex.title}).click();
     await split.getByRole('button',{name:'切到主视图'}).click();
     await main.getByText('Codex final reply').waitFor();
@@ -266,7 +390,13 @@ test('mobile switcher and Activity show active Codex and Antigravity sessions',a
       }
       if(path.endsWith('/antigravity/history')){
         assert.equal(route.request().postDataJSON().session,agy.session);
-        return route.fulfill({json:{running:hostRunning,messages:[{role:'assistant',text:'Opened host Antigravity task'}]}})
+        return route.fulfill({json:{running:hostRunning,messages:[
+          {role:'activity',turn:'history-turn',id:'command',items:[
+            {id:'command',source:'antigravity',type:'commandExecution',status:'completed',title:'Historical command',output:'Historical output'}]},
+          {role:'activity',turn:'history-turn',id:'thought',items:[
+            {id:'thought',source:'antigravity',type:'agyThought',title:'思考过程',output:'Historical thought'}]},
+          {role:'assistant',turn:'history-turn',text:'Opened host Antigravity task'}
+        ]}})
       }
       if(path.endsWith('/antigravity/submit')){
         const body=route.request().postDataJSON();
@@ -280,6 +410,8 @@ test('mobile switcher and Activity show active Codex and Antigravity sessions',a
     await Promise.all([page.waitForResponse(response=>response.url().endsWith('/antigravity/active')),page.goto(origin+base+'/')]);
     const bar=page.locator('#workspace-switcher'),activity=page.locator('#activity-view'),main=page.locator('#messages');
     assert(await bar.isHidden());
+    assert.equal(await page.locator('main > header #workspace-switcher').count(),1);
+    assert.equal(await page.locator('#header-thread').count(),0);
     await page.getByRole('button',{name:'打开侧边栏',exact:true}).tap();
     const showActivity=page.getByRole('button',{name:'活动视图',exact:true});
     await showActivity.tap();
@@ -298,6 +430,15 @@ test('mobile switcher and Activity show active Codex and Antigravity sessions',a
     assert(await bar.evaluate(node=>node.getBoundingClientRect().right<=innerWidth+1&&document.documentElement.scrollWidth<=innerWidth));
     await pill.tap();
     await main.getByText('Opened host Antigravity task').waitFor();
+    const history=main.locator('details.agy-timeline');
+    assert.equal(await history.count(),1);
+    assert.equal(await history.getAttribute('open'),null);
+    assert.equal(await history.locator('summary').innerText(),'执行记录 · 2 条');
+    assert(await history.getByText('Historical output').isHidden());
+    await history.locator('summary').tap();
+    assert(await history.getByText('Historical output').isVisible());
+    assert(await history.getByText('Historical thought').isVisible());
+    await history.locator('summary').tap();
     assert.equal(await pill.count(),0);
     assert(await bar.getByRole('button',{name:/Running Codex task/}).isVisible());
     await page.locator('#prompt').fill('Follow up on the host turn');
@@ -475,8 +616,8 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
           action.top>=head.top-2&&action.bottom<=head.bottom+2)
     });
     assert.equal(await page.locator('#header-agent').count(),0);
-    assert.equal(await codexChat.locator('.session-agent[data-agent=codex]').textContent(),'C');
-    assert.equal(await discovered.locator('.session-agent[data-agent=antigravity]').textContent(),'A');
+    assert.equal(await codexChat.getByRole('img',{name:'Codex'}).locator('img').getAttribute('src'),'/codex.png');
+    assert.equal(await discovered.getByRole('img',{name:'Antigravity'}).locator('use').getAttribute('href'),'/icons.svg#agent-antigravity');
     const longChat=project.getByRole('button',{name:/A long conversation.*Antigravity/});
     assert(await longChat.locator('.session-agent').evaluate(badge=>
       badge.getBoundingClientRect().right<=badge.closest('.history-row')!.getBoundingClientRect().right+1));
@@ -521,7 +662,12 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
     await page.locator('#send').click();
     await drawer.click();
     const running=project.getByRole('button',{name:/Hello.*Antigravity.*进行中/});
-    await running.locator('.sidebar-session-dot[data-status=running]').waitFor();
+    const runningDot=running.locator('.sidebar-session-dot[data-status=running]');
+    await runningDot.waitFor();
+    assert.equal(await runningDot.evaluate(dot=>getComputedStyle(dot).animationName),'session-status-pulse');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    assert.equal(await runningDot.evaluate(dot=>getComputedStyle(dot).animationName),'none');
+    await page.emulateMedia({reducedMotion:'no-preference'});
     assert.doesNotMatch(await running.innerText(),/进行中/);
     await codexChat.click();
     await page.locator('#messages').getByText('Codex reply',{exact:true}).waitFor();
@@ -534,8 +680,20 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
     assert.equal(await page.locator('#messages').getByText('Unified reply').count(),0);
     await drawer.click();
     await codexChat.locator('.sidebar-session-dot[data-status=done]').waitFor();
-    await project.getByRole('button',{name:/Hello.*Antigravity/}).click();
+    const completed=project.getByRole('button',{name:/Hello.*Antigravity/});
+    const unreadDot=completed.locator('.sidebar-session-dot[data-status=unread]');
+    assert.equal(await unreadDot.getAttribute('title'),'已完成，未读');
+    const unreadColor=await unreadDot.evaluate(dot=>getComputedStyle(dot).backgroundColor);
+    assert.equal(unreadColor,'rgb(36, 129, 91)');
+    await completed.click();
     await page.locator('#messages').getByText('Unified reply',{exact:true}).waitFor();
+    await drawer.click();
+    const readDot=completed.locator('.sidebar-session-dot[data-status=done]');
+    assert.deepEqual(await readDot.evaluate(dot=>{
+      const style=getComputedStyle(dot);
+      return [style.backgroundColor,style.borderTopColor]
+    }),['rgba(0, 0, 0, 0)',unreadColor]);
+    await page.keyboard.press('Escape');
     await page.locator('#prompt').fill('Antigravity draft');
     await page.reload();
     assert.equal(await page.locator('#prompt').inputValue(),'Antigravity draft');
@@ -592,6 +750,8 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
     await dialog.getByRole('searchbox').fill('/another-project');
     assert(await dialog.getByRole('button',{name:'打开输入的主机目录'}).isVisible());
     await page.keyboard.press('Escape');
+    await page.locator('#composer [data-action=permissions]').click();
+    await dialog.getByRole('button',{name:'请求批准',exact:true}).click();
     await page.locator('#composer [data-action=permissions]').click();
     await dialog.getByRole('button',{name:'完全访问权限',exact:true}).click();
     await dialog.getByRole('button',{name:'确认',exact:true}).click();
@@ -838,6 +998,45 @@ test('tablet account usage shows remaining quota graphically and refreshes after
     await page.getByRole('button',{name:'刷新用量'}).tap();
     await page.getByText('Antigravity 用量暂时不可用',{exact:true}).waitFor();
     await page.getByRole('progressbar',{name:'Codex 5 小时剩余额度'}).waitFor();
+  }finally{await browser.close()}
+});
+
+test('a project opens with at most five sessions even when the active session is older',async()=>{
+  const browser=await chromium.launch(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'});
+  try{
+    const page=await browser.newPage({viewport:{width:1100,height:850},serviceWorkers:'block'});
+    page.setDefaultTimeout(6000);
+    const assets=process.env.WORKBENCH_ASSET_DIR??fileURLToPath(new URL('../web/',import.meta.url));
+    const origin='http://localhost:49012',scope='d'.repeat(64),base='/devices/'+scope;
+    const template=await readFile(assets+'/index.html','utf8');
+    await page.addInitScript(({scope})=>{
+      const key='receiver:'+scope+':tim-ser-chats-v2';
+      if(localStorage.getItem(key))return;
+      const chats=Array.from({length:8},(_,i)=>({id:'chat'+i,harness:i%2?'antigravity':'codex',
+        title:'项目聊天 '+i,cwd:'/project',updated:100-i,draft:'',files:[],messages:[{role:'user',text:'test'}]}));
+      localStorage.setItem(key,JSON.stringify({active:'chat6',chats,expandedProjects:['/project']}));
+    },{scope});
+    await page.route(origin+'/**',route=>{
+      const path=new URL(route.request().url()).pathname;
+      if(path===base+'/')return route.fulfill({contentType:'text/html',body:renderWorkbenchPage(template,{deviceName:'主机',scope,version:'0123456789abcdef',dictationEngine:'browser'})});
+      if(path===base+'/api/native-capability')return route.fulfill({json:{native:true}});
+      if(path.includes('/api/'))return route.fulfill({json:{items:[],models:[],projects:[]}});
+      return route.fulfill({path:assets+path});
+    });
+    await page.goto(origin+base+'/');
+    const project=page.locator('.project-group').filter({has:page.getByRole('button',{name:'project',exact:true})});
+    const header=project.locator('.project-row'),sessions=project.locator('.history-row');
+    await project.getByRole('button',{name:'展开显示'}).click();
+    await sessions.nth(7).waitFor();
+    await header.click();
+    await header.click();
+    assert.equal(await sessions.count(),5);
+    assert.match(await sessions.filter({hasText:'项目聊天 6'}).getAttribute('class')||'',/\bactive\b/);
+    await project.getByRole('button',{name:'展开显示'}).click();
+    await sessions.nth(7).waitFor();
+    await page.reload();
+    await sessions.nth(4).waitFor();
+    assert.equal(await sessions.count(),5);
   }finally{await browser.close()}
 });
 
@@ -1395,12 +1594,13 @@ for (const [mode,tier,expectedTier] of [
       return route.fulfill({path: directory + path});
     });
     await page.goto(origin + base + '/');
-    const useHostDefault=mode==='native'&&tier==='标准';
-    if(useHostDefault)assert.equal(await page.locator('#sandbox-label').innerText(),'沿用主机权限');
-    if (mode !== 'daemon'&&!useHostDefault) {
+    const changePermission=mode==='legacy'||mode==='native'&&tier!=='标准';
+    assert.equal(await page.locator('#sandbox-label').innerText(),'完全访问');
+    if (changePermission) {
       await page.locator('[data-action=permissions]').tap();
-      await page.getByRole('button', {name: '完全访问权限', exact: true}).tap();
-      await page.getByRole('button', {name: '取消', exact: true}).tap();
+      const full=page.getByRole('button', {name: '完全访问权限', exact: true});
+      await full.waitFor();
+      assert.equal(await full.getAttribute('aria-pressed'),'true');
       const review = page.getByRole('button', {name: '帮我批准', exact: true});
       assert.equal(await review.isDisabled(), mode === 'legacy');
       if (mode === 'legacy') await page.getByRole('button', {name: '请求批准', exact: true}).tap();
@@ -1499,8 +1699,8 @@ for (const [mode,tier,expectedTier] of [
     await page.locator('#send').tap();
     const payload = (await submitted).postDataJSON();
     assert.equal(payload.serviceTier,expectedTier);
-    assert.equal(payload.sandbox,mode==='legacy'?'remote-workspace':
-      mode==='daemon'||useHostDefault?'host-default':'auto-review');
+    assert.equal(payload.sandbox,mode==='legacy'?'remote-workspace':changePermission?'auto-review':'danger-full-access');
+    assert.equal(payload.approvalPolicy,'never');
     assert.deepEqual([payload.model, payload.effort, payload.prompt], ['bravo', 'high', '测试模型选择']);
     assert.deepEqual(errors.map(e=>e.message),[]);
   } finally { await browser.close() }
@@ -1917,6 +2117,9 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
     await page.getByRole('button',{name:'发起委派'}).click();
     const card=page.locator('#dispatch-cards .dispatch-card');
     await card.getByText('待确认',{exact:true}).waitFor();
+    const workersBar=page.locator('#background-workers-bar');
+    await workersBar.getByText('后台子 Worker · 1',{exact:true}).waitFor();
+    assert.equal(await workersBar.locator('.worker-strip-item').count(),1);
     const bar=page.locator('#workspace-switcher');
     assert(await bar.getByRole('button',{name:/待确认/}).isVisible());
     if(narrow){
@@ -1927,18 +2130,24 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
     await card.getByRole('button',{name:'批准执行'}).click();
     await card.getByText('等待审批',{exact:true}).waitFor();
     assert(await bar.getByRole('button',{name:/等待审批/}).isVisible());
-    await card.getByRole('button',{name:'在右侧查看'}).click();
+    await workersBar.getByRole('button',{name:'在右侧查看'}).click();
     const split=page.locator('#workbench .split-session');
     await split.getByText('正在检查构建',{exact:true}).waitFor();
+    const sideScroll=await split.locator('.side-chat-history').evaluate(el=>({
+      overflowX:getComputedStyle(el).overflowX,fits:el.scrollWidth<=el.clientWidth
+    }));
+    assert.deepEqual(sideScroll,{overflowX:'hidden',fits:true});
     if(narrow){
       assert(await page.locator('body').evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       await page.locator('#work-hide').click();
       await card.getByRole('button',{name:'停止整条调度'}).click();
-      await card.getByText('已停止',{exact:true}).waitFor()
+      await card.getByText('已停止',{exact:true}).waitFor();
+      assert(await workersBar.isHidden())
     }else{
       assert((await split.boundingBox())!.x>(await card.boundingBox())!.x);
       await card.getByRole('button',{name:'批准操作'}).click();
       await card.getByText('已回传',{exact:true}).waitFor();
+      assert(await workersBar.isHidden());
       await page.locator('#messages').getByText('已收到测试回执',{exact:true}).waitFor()
     }
     await page.reload();
@@ -1960,6 +2169,14 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
       const limit=page.waitForResponse(res=>res.url().endsWith('/orchestrator/policy')&&res.request().postDataJSON()?.maxHops===4);
       await page.locator('#dispatch-max-hops').press('Tab');assert.equal((await limit).status(),200);
       assert.equal((await cli('list','--cwd','/project')).policy.maxHops,4);
+      const permission=page.getByLabel('Codex 委派权限',{exact:true});
+      assert.equal(await permission.getAttribute('id'),'dispatch-codex-permission');
+      assert.equal(await permission.inputValue(),'danger-full-access');
+      assert.deepEqual(await permission.locator('option').evaluateAll(options=>options.map(option=>(option as HTMLOptionElement).value)),
+        ['danger-full-access','auto-review','host-default','ask']);
+      const permissionSaved=page.waitForResponse(res=>res.url().endsWith('/orchestrator/policy')&&res.request().postDataJSON()?.codexPermission==='auto-review');
+      await permission.selectOption('auto-review');assert.equal((await permissionSaved).status(),200);
+      assert.equal((await cli('list','--cwd','/project')).policy.codexPermission,'auto-review');
       await page.close();
       const cold=await cli('dispatch','--cwd','/agy-only','--from-agent','antigravity','--from-session','agy-only-source',
         '--objective','检查新项目','--no-return');

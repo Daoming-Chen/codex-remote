@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { Icon } from './Icon.js';
 
 interface Attachment {
   name: string;
@@ -14,9 +15,6 @@ interface AttachmentTrayProps {
   openFile: (file: Attachment) => void;
   progress?: string;
   remove: (file: Attachment) => void;
-}
-function Icon({ name }: { name: string }) {
-  return <svg aria-hidden="true"><use href={'/icons.svg#' + name} /></svg>;
 }
 export function renderAttachments(container: HTMLElement, props: AttachmentTrayProps) {
   render(<>{props.files.map((file, index) => <div class={file.url ? 'chip image-chip' : 'chip'} key={index}
