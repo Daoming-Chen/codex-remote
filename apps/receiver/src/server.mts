@@ -1,4 +1,4 @@
-import { createOrchestrator, workspaceKey } from './orchestrator.mjs';
+import { createOrchestrator, workspaceKey, handleMcpJsonRpc } from './orchestrator.mjs';
 import { renderWorkbenchPage } from './workbench-page.mjs';
 import { createAntigravity } from './antigravity.mjs';
 import { createDeviceDirectory, deviceDirectoryError, deviceNameEvent } from './device-directory.mjs';
@@ -43,7 +43,7 @@ if(!moduleUrl.searchParams.has('device')){
 }
 async function authorizedCli(req,action){
   const bearer=req.headers.authorization;
-  if(req.headers.origin||!['dispatch','list'].includes(action)||!/^Bearer [0-9a-f]{64}$/.test(bearer||''))return false;
+  if(req.headers.origin||!['dispatch','list','mcp','interrupt'].includes(action)||!/^Bearer [0-9a-f]{64}$/.test(bearer||''))return false;
   const secret=await readFile(cliTokenFile);
   return secret.length===64 && timingSafeEqual(secret,Buffer.from(bearer.slice(7)))
 }
@@ -1357,10 +1357,23 @@ if(deviceId)orchestrator=await createOrchestrator({
         agent:'codex',cwd:i.cwd,sessionId:i.thread,title:i.title,projectId:i.projectId
       }))
     },
-    async startTurn({id,cwd,projectId,sessionId,prompt,model,effort,serviceTier,sandbox,approvalPolicy}){
+    async startTurn({id,cwd,projectId,sessionId,prompt,model,effort,serviceTier,sandbox='danger-full-access',approvalPolicy='never'}){
       const native=(await openRemote()).nativeCall;
+      if(sandbox==='ask'||sandbox==='ask-for-approval'||approvalPolicy==='untrusted'){
+        sandbox=native?'remote-workspace':'ask-for-approval';
+      }else if(sandbox==='auto-review'&&native){
+        const catalog=await models('');
+        if(!catalog.canSetReviewer)sandbox=catalog.hostPermissions?'host-default':'remote-workspace';
+      }
       return submitCodex({id,cwd,expectedThread:sessionId,prompt,model,effort,serviceTier,
-        projectId:knownProjectIds.has(projectId)?projectId:null,sandbox:sandbox||(native?'remote-workspace':'ask-for-approval'),approvalPolicy},true)
+        projectId:knownProjectIds.has(projectId)?projectId:null,sandbox,approvalPolicy},true)
+    },
+    async steerTurn(id,prompt){
+      const job=await codexStatus(id);
+      return nativeSteer((await openRemote()).nativeCall,job.thread,job.turn,randomUUID(),prompt,[])
+    },
+    async setGoal(threadId,objective,tokenBudget){
+      return (await openRemote()).nativeCall('thread/goal/set',{threadId,objective,tokenBudget:tokenBudget??null,origin:'user'})
     },
     getTurnStatus:codexStatus,
     cancelTurn:interruptCodex,
@@ -1419,6 +1432,12 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       const chunks=[];let size=0;
       for await(const chunk of req){size+=chunk.length;if(size>64000)return json(413,{error:'调度请求过长'});chunks.push(chunk)}
       const body=JSON.parse(Buffer.concat(chunks));
+      if(action==='mcp'){
+        if(!cli)return json(403,{error:'需要本机 Bearer 凭据'});
+        const abort=new AbortController();res.once('close',()=>abort.abort());
+        return json(200,await handleMcpJsonRpc(orchestrator,body,{from:body.params?._meta?.from,signal:abort.signal}))
+      }
+      if(action==='interrupt')return json(200,await orchestrator.interrupt(body.id,body));
       if(action==='list')return json(200,{...orchestrator.list(body),...(body.cwd?{sessions:await orchestrator.sessions(body.cwd)}:{})});
       if(!['dispatch','approve','cancel','policy'].includes(action))return json(404,{error:'未知调度操作'});
       return json(200,await orchestrator[action](body,cli))
@@ -1536,9 +1555,10 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       const native=deviceId&&(await openRemote()).nativeCall;
       if(native){
         const limits=await native('account/rateLimits/read',{});
-        const buckets=limits.rateLimitsByLimitId||{codex:limits.rateLimits};
+        const buckets=Object.entries(limits.rateLimitsByLimitId??{});
+        if(!buckets.length)buckets.push(['codex',limits.rateLimits]);
         const groups=[];
-        for(const [key,bucket] of Object.entries(buckets)){
+        for(const [key,bucket] of buckets){
           if(!bucket)continue;
           const windows=[bucket.primary,bucket.secondary].filter(w=>Number.isFinite(w?.usedPercent));
           if(windows.length)groups.push({name:bucket.limitName||key,windows})
@@ -2084,7 +2104,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
     }
     json(404,{error:'未找到'})
   }catch(e){
-    if(e.httpStatus && !res.headersSent)return json(e.httpStatus,{error:e.message});
+    if(e.httpStatus && !res.headersSent)return json(e.httpStatus,{error:e.message,code:e.code});
     if(res.headersSent||res.destroyed){res.destroy();return}
     if(req.url?.startsWith('/api/web-preview/')){
       if(e.code==='LOOPBACK_PORT_DENIED')return json(403,{code:e.code,error:'主机尚未允许预览此端口。主机授权后可重新打开。'});
@@ -2096,8 +2116,12 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       return json(503,{code:e.code,error:'完成应用内的 Remote 设备授权后，即可选择主机。'});
     if(['REMOTE_NOT_PAIRED','REMOTE_HOST_ABSENT','REMOTE_HOST_OFFLINE'].includes(e.code))return json(503,{code:e.code,error:e.message,...(diagnostic&&e.code==='REMOTE_HOST_OFFLINE'?{lastDisconnect:diagnostic}:{})});
     if(req.method==='POST'&&req.url==='/api/devices')return json(503,deviceDirectoryError(e));
-    if(req.url==='/api/account-usage'&&/failed to fetch codex rate limits: error sending request/i.test(e.message))
-      return json(503,{code:'HOST_QUOTA_UNREACHABLE',error:'主机无法连接 Codex 用量服务，请稍后刷新。'});
+    if(req.url==='/api/account-usage'){
+      if(['METHOD_NOT_ALLOWED','METHOD_NOT_FOUND','FEATURE_NOT_SUPPORTED'].includes(e.code))
+        return json(501,{code:e.code,error:'请更新所选主机的 Remote 兼容插件以读取 Codex 用量。'});
+      if(/failed to fetch codex rate limits: error sending request/i.test(e.message))
+        return json(503,{code:'HOST_QUOTA_UNREACHABLE',error:'主机无法连接 Codex 用量服务，请稍后刷新。'});
+    }
     if(/TRANSPORT|CONNECT|TIMEOUT|fetch failed|Control socket|timed out/i.test([e.code,e.message,e.cause?.code].join(' ')))
       return json(503,{error:'ds-harness-remote 连接未就绪，请重试',...(diagnostic?{lastDisconnect:diagnostic}:{})});
     if(req.url==='/api/account-usage')return json(503,{error:'当前主机未返回账号用量，可稍后刷新'});

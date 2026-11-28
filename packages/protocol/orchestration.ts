@@ -8,12 +8,28 @@ export interface SessionRef {
 }
 export type DispatchStatus = 'awaiting_confirm' | 'queued' | 'running' | 'waiting_approval'
   | 'returning' | 'done' | 'stopped' | 'failed' | 'rejected';
+export type CodexDispatchPermission = 'danger-full-access' | 'auto-review' | 'host-default' | 'ask';
 export interface DispatchPolicy {
+  maxThreads?: number;
+  maxDepth?: number;
+  defaultUseGoal?: boolean;
+  defaultOnBusy?: 'interrupt'|'steer'|'queue';
   mode: 'auto' | 'confirm';
   maxHops: number;
   singleWriterLock: boolean;
+  codexPermission: CodexDispatchPermission;
 }
 export interface DispatchRequest {
+  writePaths?: string[];
+  useGoal?: boolean;
+  tokenBudget?: number|null;
+  onBusy?: 'interrupt'|'steer'|'queue';
+  operationId?: string|null;
+  depth?: number;
+  blockedByDispatchId?: string|null;
+  goalStatus?: 'active'|'paused'|'blocked'|'usage_limited'|'budget_limited'|'complete'|null;
+  liveActivity?: string|null;
+  changedFiles?: string[];
   from: SessionRef;
   to: Omit<SessionRef, 'sessionId'> & {sessionId?: string | null};
   objective: string;
@@ -27,6 +43,7 @@ export interface DispatchRecord extends Omit<DispatchRequest, 'autoReturn'> {
   hop: number;
   autoReturn: boolean;
   status: DispatchStatus;
+  permission?: CodexDispatchPermission;
   targetJobId?: string;
   returnJobId?: string;
   returnStarted?: boolean;
@@ -47,8 +64,12 @@ export function validSessionId(agent: AgentKind, value: unknown): value is strin
     : /^[A-Za-z0-9_-]{1,256}$/).test(value);
 }
 export function validPolicy(value: DispatchPolicy): boolean {
-  return ['confirm','auto'].includes(value.mode) && Number.isSafeInteger(value.maxHops)
-    && value.maxHops >= 1 && value.maxHops <= 32 && typeof value.singleWriterLock === 'boolean';
+  return [ [value.maxThreads,8],[value.maxDepth,4] ].every(([n,max])=>n===undefined||Number.isInteger(n)&&n>=1&&n<=max!)
+    && (value.defaultUseGoal===undefined||typeof value.defaultUseGoal==='boolean')
+    && (value.defaultOnBusy===undefined||['interrupt','steer','queue'].includes(value.defaultOnBusy))
+    && ['confirm','auto'].includes(value.mode) && Number.isSafeInteger(value.maxHops)
+    && value.maxHops >= 1 && value.maxHops <= 32 && typeof value.singleWriterLock === 'boolean'
+    && ['danger-full-access','auto-review','host-default','ask'].includes(value.codexPermission);
 }
 
 
@@ -81,6 +102,8 @@ export interface AgentRuntimeAdapter {
   startTurn(input: Omit<SessionRef,'sessionId'> & {sessionId?: string | null; id: string; prompt: string;
     mode?: string; model?: string; effort?: string; serviceTier?: string; sandbox?: string; approvalPolicy?: string;
     queue: boolean}): Promise<unknown>;
+  setGoal?(session:string,objective:string,budget?:number|null):Promise<unknown>;
+  steerTurn?(id:string,prompt:string):Promise<unknown>;
   getTurnStatus(id: string): Promise<RuntimeTurn>;
   cancelTurn(id: string, job: RuntimeTurn): Promise<unknown>;
   answerApproval(id: string, token: string, decision: 'allow-once' | 'reject-once'): Promise<unknown>;

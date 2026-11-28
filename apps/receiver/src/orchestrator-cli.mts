@@ -1,6 +1,7 @@
 import {readFile} from 'node:fs/promises';
 import {parseArgs} from 'node:util';
 
+import {runMcpStdio} from '../../../packages/orchestrator/src/index.ts';
 const usage=`node orchestrator-cli.mjs <list|status|dispatch> --scope <device scope>
   list --cwd <host project path>
   status <dispatch ID>
@@ -11,13 +12,13 @@ The scope is the 64-character ID in the workbench URL. Use --prompt - to read st
 
 async function main() {
   const {positionals:[command,id,...extra],values}=parseArgs({allowPositionals:true,options:{
-    scope:{type:'string'},cwd:{type:'string'},'from-agent':{type:'string'},'from-session':{type:'string'},
+    mcp:{type:'boolean'},scope:{type:'string'},cwd:{type:'string'},'from-agent':{type:'string'},'from-session':{type:'string'},
     objective:{type:'string'},prompt:{type:'string'},'to-session':{type:'string'},parent:{type:'string'},
     'no-return':{type:'boolean'},help:{type:'boolean',short:'h'}
   }});
   if(values.help){console.log(usage);return}
   const scope=values.scope||process.env.CODEX_RECEIVER_SCOPE;
-  if(!scope||!/^[0-9a-f]{64}$/.test(scope)||extra.length||!['list','status','dispatch'].includes(command)
+  if(!scope||!/^[0-9a-f]{64}$/.test(scope)||extra.length||(!values.mcp&&!['list','status','dispatch'].includes(command))
     ||(command==='status'?!id:!!id))throw Error(usage);
   const port=Number(process.env.CODEX_WEB_PORT||47831);
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid receiver port');
@@ -25,12 +26,17 @@ async function main() {
   async function call(action: string,body: object) {
     const res=await fetch('http://127.0.0.1:'+port+'/devices/'+scope+'/api/orchestrator/'+action,{
       method:'POST',redirect:'error',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-      body:JSON.stringify(body),signal:AbortSignal.timeout(60000)
+      body:JSON.stringify(body),signal:AbortSignal.timeout(65000)
     });
     const data=await res.json();if(!res.ok)throw Error(data.error||'Receiver HTTP '+res.status);
     return data;
   }
   const cwd=values.cwd;
+  if(values.mcp){
+    const from={agent:values['from-agent'],sessionId:values['from-session'],cwd};
+    if(!from.agent||!from.sessionId||!cwd)throw Error('Specify --from-agent, --from-session and --cwd');
+    return runMcpStdio(msg=>call('mcp',{...msg,params:{...msg.params,_meta:{from}}}));
+  }
   let result;
   if(command==='status'){
     result=(await call('list',{id})).records[0];

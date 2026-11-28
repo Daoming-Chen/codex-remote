@@ -41,7 +41,7 @@ async function fixture(t) {
     }};
   engine=await createOrchestrator(config);
   t.after(async()=>{await engine.close();await rm(stateDir,{recursive:true,force:true})});
-  return {get e(){return engine},starts,jobs,answers,events,
+  return {get e(){return engine},stateDir,starts,jobs,answers,events,
     record:id=>engine.list().records.find(r=>r.id===id),
     async auto(){await engine.policy({mode:'auto'})},
     async restart(){await engine.close();engine=await createOrchestrator(config)},
@@ -50,7 +50,10 @@ async function fixture(t) {
 
 test('AGY delegates to Codex and receives a bounded structured result on the original session',async t=>{
   const f=await fixture(t);await f.auto();
+  assert.equal(f.e.list().policy.codexPermission,'danger-full-access');
   const {id}=await f.e.dispatch(request);await f.e.tick();
+  assert.equal(f.starts[0].sandbox,'danger-full-access');
+  assert.equal(f.starts[0].approvalPolicy,'never');
   const job=f.jobs.get(f.record(id).targetJobId);
   Object.assign(job,{status:'done',answer:'通过',progress:{items:[{type:'commandExecution',exitCode:0}]}});
   await f.e.tick();assert.equal(f.record(id).status,'returning');await f.e.tick();
@@ -59,6 +62,47 @@ test('AGY delegates to Codex and receives a bounded structured result on the ori
   assert.equal(receipt.tools[0].exitCode,0);assert.equal(receipt.answer,'通过');
   f.jobs.get(f.record(id).returnJobId).status='done';await f.e.tick();
   assert.equal(f.record(id).status,'done');
+});
+
+test('old orchestration state inherits the Codex permission default',async t=>{
+  const f=await fixture(t);
+  const old={mode:'auto',maxHops:5,singleWriterLock:false};
+  await writeFile(join(f.stateDir,'orchestrator','state.json'),JSON.stringify({policy:old,bindings:{},records:[]}));
+  await f.restart();
+  assert.deepEqual(f.e.list().policy,{...old,maxDepth:1,maxThreads:4,defaultOnBusy:'interrupt',defaultUseGoal:true,codexPermission:'danger-full-access'});
+  await f.e.policy({maxHops:6});
+  await f.restart();
+  assert.deepEqual(f.e.list().policy,{...old,maxDepth:1,maxThreads:4,defaultOnBusy:'interrupt',defaultUseGoal:true,maxHops:6,codexPermission:'danger-full-access'});
+});
+
+test('Codex delegation applies the selected permission to outbound and return turns',async t=>{
+  const f=await fixture(t);await f.auto();
+  for(const codexPermission of ['auto-review','host-default','ask']){
+    const approvalPolicy=codexPermission==='ask'?undefined:'never';
+    await f.e.policy({codexPermission});
+    assert.equal(f.events.at(-1).type,'policy.updated');
+    assert.equal(f.events.at(-1).data.codexPermission,codexPermission);
+    const {id}=await f.e.dispatch({...request,autoReturn:false});await f.e.tick();
+    const target=f.starts.at(-1);
+    assert.equal(target.sandbox,codexPermission);
+    assert.equal(target.approvalPolicy,approvalPolicy);
+    const job=f.jobs.get(target.id);
+    job.status='done';await f.e.tick();
+    const back=await f.e.dispatch({from:f.record(id).to,to:{agent:'antigravity',sessionId:from.sessionId},
+      objective:'复核',prompt:'检查结果',autoReturn:true});
+    await f.e.tick();
+    const agy=f.starts.at(-1);
+    assert.equal(agy.agent,'antigravity');
+    assert.equal(agy.sandbox,undefined);
+    f.jobs.get(agy.id).status='done';await f.e.tick();await f.e.tick();
+    const returned=f.starts.at(-1);
+    assert.equal(returned.sessionId,job.session);
+    assert.equal(returned.sandbox,codexPermission);
+    assert.equal(returned.approvalPolicy,approvalPolicy);
+    f.jobs.get(f.record(back.id).returnJobId).status='done';await f.e.tick();
+  }
+  await assert.rejects(f.e.policy({codexPermission:'invalid'}),{httpStatus:400});
+  assert.equal(f.e.list().policy.codexPermission,'ask');
 });
 
 test('normalized workspace binding is reused across restart and replaced after archival',async t=>{
@@ -84,7 +128,7 @@ test('confirm, reject and stale approvals never launch extra turns',async t=>{
 });
 
 test('both ordinary and managed model completions are intercepted once and inherit the hop budget',async t=>{
-  const f=await fixture(t);await f.e.policy({mode:'auto',maxHops:2});
+  const f=await fixture(t);await f.e.policy({mode:'auto',maxDepth:2,maxHops:2});
   const root={id:randomUUID(),cwd,status:'done',session:'source',text:block('codex')};
   await f.e.observe('antigravity',root);await f.e.observe('antigravity',root);
   assert.equal(f.e.list().records.length,1);

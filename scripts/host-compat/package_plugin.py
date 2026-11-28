@@ -21,7 +21,7 @@ def main():
     if not npm:
         parser.error("npm not found")
     patches = [Path(__file__).resolve().with_name(f"ds-harness-remote-0.6.8-{name}.patch")
-               for name in ("service-tier", "approval-reviewer", "goals", "upload", "download", "model-defaults", "host-permissions", "antigravity-windows", "antigravity-usage")]
+               for name in ("service-tier", "approval-reviewer", "goals", "upload", "download", "model-defaults", "host-permissions", "antigravity-windows", "antigravity-usage", "codex-usage")]
     with tempfile.TemporaryDirectory() as temporary:
         source = Path(temporary) / "plugin"
         shutil.copytree(args.plugin, source, ignore=shutil.ignore_patterns("node_modules", ".git"))

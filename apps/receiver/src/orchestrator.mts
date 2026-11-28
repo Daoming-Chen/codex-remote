@@ -5,10 +5,12 @@ import {fileURLToPath} from 'node:url';
 import {isAgent, validPolicy, validSessionId} from '../../../packages/protocol/orchestration.ts';
 import type {AgentKind, AgentRuntimeAdapter, DispatchRecord, DispatchPolicy, DispatchRequest, RuntimeTurn, SessionRef} from '../../../packages/protocol/orchestration.ts';
 
+import {checkConcurrencyLimits,hasWritePathOverlap,normalizeWritePaths,SessionMailbox} from '../../../packages/orchestrator/src/index.ts';
+export {handleMcpJsonRpc} from '../../../packages/orchestrator/src/index.ts';
 type Target = DispatchRequest['to'];
 type Submission = Parameters<AgentRuntimeAdapter['startTurn']>[0];
 type Decision = Parameters<AgentRuntimeAdapter['answerApproval']>[2];
-type RecordState = DispatchRecord & {sourceJob?: string; interruptSent?: boolean};
+type RecordState = DispatchRecord & {sourceJob?: string; fingerprint?: string; rootKey?:string; goalAttempted?:boolean; interruptSent?: boolean};
 interface State {policy: DispatchPolicy; bindings: Record<string,SessionRef>; records: RecordState[]}
 type Question = {question: string; commandReview?: object; fileReview?: object; options?: {label: string}[]};
 type CodexBridge = Omit<AgentRuntimeAdapter,'getTurnStatus'|'cancelTurn'> & {
@@ -33,7 +35,7 @@ function runtimeError(error: unknown) {
 }
 const terminal = new Set(['done','stopped','failed','rejected']);
 const stopped = new Set(['paused','stopped','interrupted','cancelled']);
-const defaults: DispatchPolicy = {mode:'confirm', maxHops:3, singleWriterLock:true};
+const defaults: DispatchPolicy = {mode:'confirm', maxHops:3,maxDepth:1,maxThreads:4,defaultUseGoal:true,defaultOnBusy:'interrupt', singleWriterLock:true, codexPermission:'danger-full-access'};
 function requireValue(ok: unknown, message: string, httpStatus=400): asserts ok {
   if (!ok) throw Object.assign(Error(message), {httpStatus});
 }
@@ -113,6 +115,9 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
   await mkdir(folder,{recursive:true});
   let state: State={policy:{...defaults},bindings:{},records:[]};
   try {state=JSON.parse(await readFile(path,'utf8'))} catch(error) {const e=runtimeError(error);if(e.code!=='ENOENT')throw e}
+  state.policy={...defaults,...state.policy};
+  const listeners=new Set<(record:DispatchRecord)=>void>();
+  const mailbox=new SessionMailbox<RecordState>();
   let checkpoint=JSON.stringify(state);
   let tail: Promise<unknown>=Promise.resolve(),timer: NodeJS.Timeout | undefined,closed=false;
   function serialized<T>(work: ()=>Promise<T>) {
@@ -131,6 +136,7 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
       throw Object.assign(Error('保存调度状态失败',{cause:error}),{code:'STATE_WRITE'});
     }
     checkpoint=next;
+    if(type==='dispatch.updated')for(const listener of listeners)listener(structuredClone(data as DispatchRecord));
     onEvent(type,structuredClone(data));
   }
   const records: RecordState[]=state.records;
@@ -155,6 +161,23 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     const record: RecordState={id,chainId:parent?.chainId||id,parentDispatchId:parent?.id||null,sourceJob,hop,from,to,
       objective:body.objective.trim(),prompt:body.prompt,autoReturn:body.autoReturn!==false,
       status:state.policy.mode==='confirm'?'awaiting_confirm':'queued',createdAt:Date.now(),updatedAt:Date.now()};
+    const writePaths=normalizeWritePaths(body.writePaths);
+    requireValue(body.operationId==null||typeof body.operationId==='string'&&body.operationId.length>0&&body.operationId.length<=256,'无效幂等键');
+    requireValue(body.useGoal===undefined||typeof body.useGoal==='boolean','无效 Goal 选项');
+    requireValue(body.tokenBudget==null||Number.isSafeInteger(body.tokenBudget)&&body.tokenBudget>0,'无效 token 预算');
+    requireValue(body.onBusy===undefined||['interrupt','steer','queue'].includes(body.onBusy),'无效忙碌策略');
+    const fingerprint=JSON.stringify([from,to,record.objective,record.prompt,record.autoReturn,parent?.id,writePaths,body.useGoal,body.tokenBudget,body.onBusy]);
+    const previous=body.operationId&&records.find(r=>r.operationId===body.operationId&&r.from.agent===from.agent&&r.from.sessionId===from.sessionId);
+    if(previous){
+      if(previous.fingerprint!==fingerprint)throw Object.assign(Error('Operation ID conflict'),{httpStatus:409,code:'OPERATION_ID_CONFLICT'});
+      return previous;
+    }
+    const rootKey=parent?.rootKey??JSON.stringify([workspaceKey(from.cwd),from.agent,from.sessionId]);
+    const siblings=records.filter(r=>(r.rootKey??JSON.stringify([workspaceKey(r.from.cwd),r.from.agent,r.from.sessionId]))===rootKey);
+    checkConcurrencyLimits({records:siblings.map(r=>({...r,chainId:rootKey})),chainId:rootKey,parentDepth:parent?.depth??(parent?1:0),policy:state.policy});
+    Object.assign(record,{rootKey,fingerprint,operationId:body.operationId,depth:(parent?.depth??(parent?1:0))+1,
+      writePaths:body.writePaths===undefined?undefined:writePaths,onBusy:body.onBusy??state.policy.defaultOnBusy,
+      useGoal:body.useGoal??state.policy.defaultUseGoal,tokenBudget:body.tokenBudget});
     records.push(record);
     await commit('dispatch.updated',record);
     return record;
@@ -179,11 +202,12 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     if(!r.sourceJob)requireValue((await sessions(r.from)).some(s=>s.sessionId===r.from.sessionId),
       '发起会话已删除、归档或不属于此项目',409);
     const available=await sessions(r.to),bound=state.bindings[bindingKey(r.to)];
+    const idle=available.filter(s=>!records.some(other=>other!==r&&!terminal.has(other.status)&&other.targetJobId&&other.to.agent===s.agent&&other.to.sessionId===s.sessionId));
     const selected=r.to.sessionId?available.find(s=>s.sessionId===r.to.sessionId):
-      bound?available.find(s=>s.sessionId===bound.sessionId):available[0];
+      idle.find(s=>s.sessionId===bound?.sessionId)??idle[0];
     requireValue(!r.to.sessionId||selected,'目标会话已删除、归档或不属于此项目',409);
     if(selected)r.to={...r.to,...selected};
-    await update(r,{targetJobId:randomUUID()});
+    await update(r,{targetJobId:randomUUID(),permission:state.policy.codexPermission});
   }
   async function status(adapter: AgentRuntimeAdapter,id: string) {
     try {return await adapter.getTurnStatus(id)}
@@ -208,7 +232,9 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
       try {
         if(returning && !(await sessions(target)).some(s=>s.sessionId===target.sessionId))
           throw Error('发起会话已删除、归档或不属于此项目');
-        await adapter.startTurn({...target,id,prompt:returning?'委派结果\n'+r.summary:r.prompt,queue:true});
+        const sandbox=state.policy.codexPermission;
+        const permissions=target.agent!=='codex'?{}:sandbox==='ask'?{sandbox}:{sandbox,approvalPolicy:'never'};
+        await adapter.startTurn({...target,id,prompt:returning?'委派结果\n'+r.summary:r.prompt,queue:true,...permissions});
       } catch(error) {const e=runtimeError(error);if(e.code==='SESSION_BUSY')return;throw e}
       return;
     }
@@ -218,6 +244,19 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
       if(r.to.sessionId!==sessionId || state.bindings[key]?.sessionId!==sessionId) {
         r.to={...r.to,sessionId};state.bindings[key]={...r.to,sessionId};await update(r,{});
       }
+    }
+    if(!returning){
+      if(r.useGoal&&sessionId&&target.agent==='codex'&&!r.goalAttempted&&codexBridge.setGoal){
+        await update(r,{goalAttempted:true});
+        try{await codexBridge.setGoal(sessionId,r.objective,r.tokenBudget);await update(r,{goalStatus:'active'})}catch{/* Older hosts support plain turns only. */}
+      }
+      const items=job.progress?.items??(job.rows??[]).flatMap(row=>row.items??[]);
+      const last=items.at(-1);
+      const changedFiles=[...new Set([...(r.changedFiles??[]),...items.flatMap(i=>i.changes?.map(c=>c.path)??[])])];
+      const liveActivity=String(last?.title??last?.command??last?.type??'').split(/\r?\n/)[0].slice(0,240)||null;
+      const goalStatus=(job as RuntimeTurn & {goal?:{status:DispatchRecord['goalStatus']}}).goal?.status??r.goalStatus;
+      if(liveActivity!==r.liveActivity||JSON.stringify(changedFiles)!==JSON.stringify(r.changedFiles)||goalStatus!==r.goalStatus)
+        await update(r,{liveActivity,changedFiles,goalStatus});
     }
     if(job.status==='done') {
       await intercept(returning?r.from:r.to,job,r);
@@ -247,7 +286,18 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
           }
           const same=records.filter(other=>other!==r && other.targetJobId && !terminal.has(other.status)
             && workspaceKey(other.to.cwd)===workspaceKey(r.to.cwd));
-          if(same.length && (state.policy.singleWriterLock||same.some(other=>other.to.agent===r.to.agent)))continue;
+          const busy=same.find(o=>r.to.sessionId&&o.to.agent===r.to.agent&&o.to.sessionId===r.to.sessionId&&!o.returnJobId);
+          if(busy&&!busy.cancelRequested&&r.onBusy!=='queue'){
+            await mailbox.deliver(String(r.to.sessionId),{fingerprint:r.id,onBusy:r.onBusy??'interrupt'},{
+              busy:()=>true,interrupt:()=>update(busy,{cancelRequested:true}),queue:async()=>r,send:async()=>r,
+              steer:async()=>{requireValue(codexBridge.steerTurn&&r.to.agent==='codex','主机不支持插话',409);
+                await codexBridge.steerTurn(busy.targetJobId!,r.prompt);await update(r,{status:'done',summary:'已发送补充要求'});return r}
+            });
+            if(terminal.has(r.status))continue;
+          }
+          const blocker=busy??same.find(other=>state.policy.singleWriterLock&&hasWritePathOverlap(r.writePaths,other.writePaths));
+          if(blocker){if(r.blockedByDispatchId!==blocker.id)await update(r,{blockedByDispatchId:blocker.id});continue}
+          r.blockedByDispatchId=null;
           await reserve(r);
         }
         await advance(r);
@@ -272,6 +322,20 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
       return structuredClone({records:records.filter(r=>(!id||r.id===id)&&(!key||workspaceKey(r.from.cwd)===key)),
         policy:state.policy,bindings:Object.values(state.bindings).filter(b=>!key||workspaceKey(b.cwd)===key)});
     },
+    subscribe(listener:(record:DispatchRecord)=>void){listeners.add(listener);return ()=>{listeners.delete(listener)}},
+    interrupt(id:string,options:{mode?:'interrupt'|'steer';redirectPrompt?:string;reason?:string}={}){return serialized(async()=>{
+      const r=find(id);requireValue(r&&!terminal.has(r.status),'委派已结束或不存在',409);
+      requireValue(!options.mode||['interrupt','steer'].includes(options.mode),'无效中断模式');
+      if(options.mode==='steer'){
+        requireValue(options.redirectPrompt&&r.to.agent==='codex'&&r.targetJobId&&!r.returnJobId&&codexBridge.steerTurn,'此任务不支持插话',409);
+        await codexBridge.steerTurn(r.targetJobId,options.redirectPrompt);
+      }else{
+        await update(r,{cancelRequested:true,status:r.targetJobId?r.status:'stopped',summary:options.reason});
+        if(r.targetJobId)await advance(r);
+        if(options.redirectPrompt)await add({...r,prompt:options.redirectPrompt,operationId:null,onBusy:'queue'});
+      }
+      schedule();return structuredClone(r);
+    })},
     sessions:async (cwd: string)=>(await Promise.all((['codex','antigravity'] as const).map(agent=>sessions({agent,cwd})))).flat(),
     async dispatch(body: DispatchRequest,fromCli=false) {
       return serialized(async()=>{

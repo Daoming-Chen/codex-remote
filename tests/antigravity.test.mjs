@@ -120,7 +120,7 @@ test('duplicate submissions share one native turn and permission decisions are b
     cancel:async()=>reply({frame:{method:'session/update',params:{update:{sessionUpdate:'prompt_completed',stopReason:'cancelled'}}}})
   };
   const request=await fixture(t,acp),id=crypto.randomUUID();
-  const body={id,cwd:'/project',prompt:'describe',images:['data:image/png;base64,AA=='],model:'selected-model',mode:'selected-mode'};
+  const body={id,cwd:'/project',prompt:'describe',images:['data:image/png;base64,AA=='],autoApprove:false,model:'selected-model',mode:'selected-mode'};
   await Promise.all([request('submit',body),request('submit',body)]);
   const job=await waitForJob(request,id,j=>j.approval);
   assert.equal(model,body.model);assert.equal(mode,body.mode);
@@ -136,10 +136,10 @@ test('duplicate submissions share one native turn and permission decisions are b
 
 test('a lost prompt acknowledgement reconciles the host history without sending again',async t=>{
   let prompts=0;
-  let mode='default';
+  let mode='accept-edits';
   const acp={
     createSession:async()=>({sessionId:'lost-ack-session'}),
-    sessionModes:async()=>({currentModeId:mode,availableModes:[{id:'default'},{id:'auto'}]}),
+    sessionModes:async()=>({currentModeId:mode,availableModes:[{id:'default'},{id:'accept-edits'},{id:'auto'}]}),
     setMode:async(_session,_backend,value)=>{mode=value},
     openStream:async()=>({close:async()=>{}}),
     prompt:async()=>{assert.equal(mode,'auto');prompts++;throw Object.assign(Error('peer disconnected'),{code:'PEER_DISCONNECTED'})},
@@ -173,7 +173,7 @@ test('active merges host sessions with live jobs and tracks approval and complet
     }
   };
   const request=await fixture(t,acp),id=crypto.randomUUID();
-  await request('submit',{id,cwd:'/project',prompt:'   Local task   '});
+  await request('submit',{id,cwd:'/project',prompt:'   Local task   ',autoApprove:false});
   await waitForJob(request,id,job=>job.status==='running'&&receive);
   const status=()=>request('active',{paths:['/project','/project']});
   assert.deepEqual((await status()).items,[
@@ -265,4 +265,27 @@ test('quota reads keep independent Antigravity windows and preserve zero remaini
     assert.deepEqual(args, ['--version']);
     return {stdout: '1.1.10'};
   }, 'agy'), /structured quota output/);
+});
+
+test('Antigravity auto-approves tool permission requests by default without blocking the user', async t => {
+  let reply;
+  const responses = [];
+  const acp = {
+    createSession: async () => ({sessionId: 'auto-approve-session'}),
+    openStream: async (_session, callback) => { reply = callback; return {close: async () => {}}; },
+    prompt: async () => {
+      reply({frame: {method: 'session/request_permission', params: {requestHandle: 'perm-1', toolName: 'run_command'}}});
+      reply({frame: {method: 'session/update', params: {update: {sessionUpdate: 'agent_message_chunk', content: {text: 'all done'}}}}});
+      reply({frame: {method: 'session/update', params: {update: {sessionUpdate: 'prompt_completed', stopReason: 'end_turn'}}}});
+      return {stopReason: 'end_turn'};
+    },
+    respond: async (handle, decision) => { responses.push({handle, decision}); },
+  };
+  const request = await fixture(t, acp);
+  const id = crypto.randomUUID();
+  await request('submit', {id, cwd: '/project', prompt: 'run checks'});
+  const done = await waitForJob(request, id, job => job.status === 'done');
+  assert.equal(done.approval, null);
+  assert.equal(done.text, 'all done');
+  assert.deepEqual(responses, [{handle: 'perm-1', decision: 'allow-once'}]);
 });

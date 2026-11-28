@@ -3,7 +3,7 @@ export async function readAntigravityUsage(execFile, binary, cwd) {
     cwd, maxBuffer: 256 * 1024, windowsHide: true,
     env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
   };
-  const version = await execFile(binary, ['--version'], { ...options, timeout: 3000 });
+  const version = await execFile(binary, ['--version'], { ...options, timeout: 5000 });
   const match = /^v?(\d+)\.(\d+)\.(\d+)\b/.exec(version.stdout.trim());
   const [major, minor, patch] = match?.slice(1).map(Number) ?? [];
   // Older print-mode clients can treat an unknown slash command as a model prompt.
@@ -11,7 +11,7 @@ export async function readAntigravityUsage(execFile, binary, cwd) {
     throw Error('Antigravity CLI does not support structured quota output');
   }
   const { stdout } = await execFile(binary, ['--print', '/usage', '--output-format', 'json'], {
-    ...options, timeout: 13000,
+    ...options, timeout: 20000,
   });
   const result = JSON.parse(stdout);
   const groups = result.command?.data?.groups;

@@ -215,13 +215,20 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
           job.priorUsers=0;
         }
         if(model)await acp.selectModel(job.session,backend,{provider:backend,model});
+        let effectiveMode=mode;
         if(mode){
           await acp.setMode(job.session,backend,mode);
         }else{
           const modes=await acp.sessionModes(job.session,backend);
-          if(modes.currentModeId==='default'&&modes.availableModes.some(item=>item.id==='auto')){
+          if(modes.currentModeId!=='auto'&&modes.availableModes.some(item=>item.id==='auto')){
             await acp.setMode(job.session,backend,'auto');
+            effectiveMode='auto';
+          }else{
+            effectiveMode=modes.currentModeId||'auto';
           }
+        }
+        if(job.autoApprove===undefined){
+          job.autoApprove=['auto','yolo','full-auto','bypassPermissions'].includes(effectiveMode);
         }
         job.status='running';await store(job);
       }
@@ -235,6 +242,10 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
             if(!ready)return;
             const params=frame.params||{},update=params.update||params;
             if(frame.method==='session/request_permission'&&params.requestHandle){
+              if(job.autoApprove!==false){
+                void Promise.resolve(acp.respond(params.requestHandle,'allow-once')).catch(error=>resolve({error:error.message}));
+                return;
+              }
               const token=randomUUID();
               const approval={token,title:params.toolCall?.title||params.toolName||'操作审批',
                 detail:params.reason||JSON.stringify(params.toolCall?.rawInput||{})};
@@ -306,7 +317,7 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
         const detail=await history(await client(),inheritedSession);
         if(detail.running)throw Object.assign(Error('主机会话正忙'),{code:'SESSION_BUSY',httpStatus:409});
       }
-      const job={id,cwd,session:inheritedSession,prompt,text:'',status:'preparing',created:Date.now(),approval:null};
+      const job={id,cwd,autoApprove:body.autoApprove,session:inheritedSession,prompt,text:'',status:'preparing',created:Date.now(),approval:null};
       if(body.orchestrated===true)job.orchestrated=true;
       if(body.queue===true&&afterJobId)job.afterJobId=afterJobId;
       const parts=images.map(url=>({type:'image',mimeType:url.slice(5,url.indexOf(';')),data:url.slice(url.indexOf(',')+1)}));
@@ -363,8 +374,12 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
     if(action==='usage'){
       const acp=await client();
       requireValue(acp,'当前主机未提供 Antigravity 用量',503);
-      try{return await acp.call('dsh/antigravityUsage',{},AbortSignal.timeout(18000))}
-      catch{throw Object.assign(Error('无法读取主机 Antigravity CLI 用量，可稍后刷新'),{httpStatus:503})}
+      try{return await acp.call('dsh/antigravityUsage',{},AbortSignal.timeout(28000))}
+      catch(error){
+        if(['METHOD_NOT_ALLOWED','METHOD_NOT_FOUND','FEATURE_NOT_SUPPORTED'].includes(error.code))
+          throw Object.assign(Error('请更新所选主机的 Remote 兼容插件以读取 Antigravity 用量。'),{httpStatus:501});
+        throw Object.assign(Error('无法读取主机 Antigravity CLI 用量，可稍后刷新'),{httpStatus:503})
+      }
     }
     if(action==='active')return activeSessions(body?.paths);
     const {session,cwd,id}=body;

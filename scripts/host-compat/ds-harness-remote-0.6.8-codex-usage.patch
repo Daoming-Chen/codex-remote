@@ -1,0 +1,36 @@
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -94667,6 +94667,7 @@
+ ]);
+ var schemas = {
+   "account/read": external_exports.object({ refreshToken: external_exports.literal(false).optional() }).strict(),
++  "account/rateLimits/read": external_exports.object({}).strict(),
+   "model/list": external_exports.object({
+     cursor: cursor2,
+     limit: external_exports.number().int().min(1).max(100).optional(),
+@@ -95825,6 +95826,25 @@
+     if (call.method === "account/read") {
+       return sanitizeAccount(await this.callUpstream(call.method, call.params));
+     }
++    if (call.method === "account/rateLimits/read") {
++      const result = await this.callUpstream(call.method, call.params);
++      assertCurrent();
++      const window = (value) => Number.isFinite(value?.usedPercent) ? {
++        usedPercent: value.usedPercent,
++        windowDurationMins: Number.isFinite(value.windowDurationMins) ? value.windowDurationMins : null,
++        resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null
++      } : null;
++      const bucket = (value) => value ? {
++        limitName: typeof value.limitName === "string" ? value.limitName.slice(0, 100) : null,
++        primary: window(value.primary),
++        secondary: window(value.secondary)
++      } : null;
++      const buckets = Object.entries(result?.rateLimitsByLimitId ?? {}).slice(0, 20);
++      return {
++        rateLimits: bucket(result?.rateLimits),
++        rateLimitsByLimitId: Object.fromEntries(buckets.map(([id, value]) => [id, bucket(value)]))
++      };
++    }
+     if (call.method === "project/list") {
+       return sanitizeProjectList(await this.callUpstream(call.method, call.params));
+     }
