@@ -140,6 +140,121 @@ export function webPreviewAccess(runtime,client){
     }
   }
 }
+const attentionPriority={waiting_approval:5,waiting_question:4,running:3,failed:2,completed:1};
+const activeAttentionStatus=new Set(['running','waiting_approval','waiting_question']);
+export function normalizeAttentionItem(raw){
+  if(!raw||typeof raw!=='object'||typeof raw.sessionId!=='string')return null;
+  let agent,sessionId,cwd='';
+  if(raw.backend==='codex'){
+    agent='codex';
+    sessionId=raw.sessionId.startsWith('codex:')?raw.sessionId.slice(6):raw.sessionId;
+    if(typeof raw.workspaceId==='string'&&raw.workspaceId.startsWith('codex:cwd:'))cwd=raw.workspaceId.slice(10);
+  }else if(raw.backend==='acp'&&raw.acpAdapter==='antigravity'){
+    agent='antigravity';
+    sessionId=raw.sessionId.startsWith('antigravity:')?raw.sessionId.slice(12):raw.sessionId;
+    if(typeof raw.workspaceId==='string'&&raw.workspaceId.startsWith('antigravity:cwd:'))cwd=raw.workspaceId.slice(16);
+  }else return null;
+  if(!sessionId)return null;
+  const status=({running:'running',waiting_approval:'waiting_approval',waiting_question:'waiting_question',
+    completed_unread:'completed',failed_unread:'failed'})[raw.status];
+  if(!status)return null;
+  return {
+    id:typeof raw.id==='string'&&raw.id?raw.id:agent+':'+sessionId,
+    agent,sessionId,status,
+    title:typeof raw.sessionTitle==='string'?raw.sessionTitle:'',
+    cwd,
+    updatedAt:Number.isFinite(raw.updatedAt)?raw.updatedAt:Date.now()
+  }
+}
+export function createAttentionBridge(client){
+  const rawItems=new Map(),sessions=new Map(),listeners=new Set(),snapshotListeners=new Set();
+  let receivedEvent=false,hasSnapshot=false,closed=false,started=false,retryAt=0;
+  const sessionKey=(agent,sessionId)=>agent+':'+sessionId;
+  const emit=update=>{for(const listener of listeners){try{listener(update)}catch{}}};
+  function recomputeSession(key,fallback){
+    let best=null;
+    for(const item of rawItems.values()){
+      if(sessionKey(item.agent,item.sessionId)!==key)continue;
+      if(!best||(attentionPriority[item.status]||0)>(attentionPriority[best.status]||0)||
+        ((attentionPriority[item.status]||0)===(attentionPriority[best.status]||0)&&item.updatedAt>=best.updatedAt)){
+        best=item;
+      }
+    }
+    const prev=sessions.get(key);
+    if(best){
+      const next={agent:best.agent,sessionId:best.sessionId,status:best.status,
+        title:best.title||prev?.title||'',cwd:best.cwd||prev?.cwd||'',updatedAt:best.updatedAt};
+      sessions.set(key,next);
+      if(!prev||prev.status!==next.status||prev.title!==next.title||prev.cwd!==next.cwd||prev.updatedAt!==next.updatedAt)emit(next);
+    }else if(prev){
+      sessions.delete(key);
+      if(activeAttentionStatus.has(prev.status)){
+        emit({agent:prev.agent,sessionId:prev.sessionId,status:'cancelled',
+          title:prev.title||fallback?.title||'',cwd:prev.cwd||fallback?.cwd||'',updatedAt:Date.now()});
+      }
+    }
+  }
+  function applySnapshot(items){
+    if(!Array.isArray(items))return;
+    const touched=new Set(sessions.keys());
+    rawItems.clear();
+    for(const raw of items){
+      const item=normalizeAttentionItem(raw);
+      if(!item)continue;
+      rawItems.set(item.id,item);
+      touched.add(sessionKey(item.agent,item.sessionId));
+    }
+    for(const key of touched)recomputeSession(key);
+    hasSnapshot=true;
+    for(const listener of snapshotListeners)listener([...sessions.values()])
+  }
+  function applyEvent(data){
+    if(!data||typeof data!=='object')return;
+    if(data.type==='snapshot'){applySnapshot(data.items);return}
+    if(data.type==='upsert'){
+      const item=normalizeAttentionItem(data.item);
+      if(!item)return;
+      rawItems.set(item.id,item);
+      recomputeSession(sessionKey(item.agent,item.sessionId),item);
+      return
+    }
+    if(data.type==='remove'&&typeof data.itemId==='string'){
+      const existing=rawItems.get(data.itemId);
+      if(!existing)return;
+      rawItems.delete(data.itemId);
+      recomputeSession(sessionKey(existing.agent,existing.sessionId),existing);
+    }
+  }
+  const unsubscribeEvent=typeof client?.onEvent==='function'?client.onEvent(event=>{
+    if(event?.event==='attention.follow.event'){
+      receivedEvent=true;
+      applyEvent(event.data)
+    }
+  }):()=>{};
+  function start(){
+    if(closed||started||Date.now()<retryAt||typeof client?.rpc!=='function')return;
+    started=true;
+    void Promise.resolve().then(()=>client.rpc('attention.follow',{enabled:true},AbortSignal.timeout(10000)))
+      .then(result=>{if(!closed&&!receivedEvent)applySnapshot(result?.items)})
+      .catch(error=>{
+        if(error?.code==='METHOD_NOT_FOUND'||error?.code==='METHOD_NOT_ALLOWED')return;
+        started=false;retryAt=Date.now()+5000
+      });
+  }
+  return {
+    start,
+    follow(listener,onSnapshot){
+      listeners.add(listener);
+      if(onSnapshot)snapshotListeners.add(onSnapshot);
+      start();
+      for(const item of sessions.values()){try{listener(item)}catch{}}
+      if(onSnapshot&&hasSnapshot)onSnapshot([...sessions.values()]);
+      return ()=>{listeners.delete(listener);snapshotListeners.delete(onSnapshot)};
+    },
+    items:()=>[...sessions.values()],
+    close(){closed=true;unsubscribeEvent();listeners.clear();snapshotListeners.clear();rawItems.clear();sessions.clear()}
+  }
+}
 async function connect(relay){
 await requireReceiverIdentity();
 const {runtime}=createClient(relay);
@@ -156,8 +271,11 @@ try {
    throw error
  });
  const target=remote.target;
+ const attention=createAttentionBridge(remote.client);
+ attention.start();
  let closeDetail=null;
  remote.client.onClose(error=>{
+   attention.close();
    if(closeDetail&&error?.code==='CLIENT_CLOSED')return;
    const message=error?.message||'';
    const known=['Active WebRTC channel closed','Relay data socket closed','Relay peer detached','Control authorization lease expired','Adaptive connection was aborted','Adaptive transport closed'];
@@ -172,6 +290,9 @@ try {
  const context={runtime,connectionId:randomUUID(),deviceId:target.deviceId,deviceName:target.name,
    antigravity:new AgentAcpClient(remote.client,remote.features.acpModelLoadsSession?['agent.acp.antigravity.model-load.v1']:[]),
    probe:(timeout=6000)=>remote.client.rpc('harness.transport.describe',{},AbortSignal.timeout(timeout)),
+   followAttention:attention.follow,
+   startAttention:attention.start,
+   getAttentionItems:attention.items,
    nativeStream:codex,
    ...webPreviewAccess(runtime,remote.client),
    nativeCall:codex?(method,params)=>codex.request(method,params,AbortSignal.timeout(30000)):null,

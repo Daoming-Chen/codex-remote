@@ -37,6 +37,8 @@ function safeHref(href: string) {
   if (/^[a-z]:[\\/]/i.test(href)) href='/'+href.replace(/\\/g,'/');
   try {
     const target=new URL(href,'https://receiver.invalid/');
+    if (/^file:\/\/\//i.test(href)&&target.protocol==='file:'&&!target.host&&/\.(?:md|markdown)$/i.test(target.pathname)&&!target.pathname.startsWith('//'))
+      return target.pathname+target.hash;
     return ['http:', 'https:', 'mailto:', 'tel:'].includes(target.protocol) ? href : null;
   } catch { return null }
 }

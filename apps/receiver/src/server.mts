@@ -1,6 +1,6 @@
 import { createOrchestrator, workspaceKey, handleMcpJsonRpc } from './orchestrator.mjs';
 import { renderWorkbenchPage } from './workbench-page.mjs';
-import { createAntigravity } from './antigravity.mjs';
+import { createAntigravity, validImages } from './antigravity.mjs';
 import { createDeviceDirectory, deviceDirectoryError, deviceNameEvent } from './device-directory.mjs';
 import {fileChunks, fileMime, filePreview, filePreviewLimit, fileDownloadLimit} from './project-file-content.mjs';
 import {pipeline} from 'node:stream/promises';
@@ -12,7 +12,7 @@ const moduleUrl=new URL(import.meta.url);
 const deviceId=moduleUrl.searchParams.get('device')||process.env.CODEX_RECEIVER_DEVICE_ID;
 const transportUrl=new URL('./transport.mjs',import.meta.url);
 if(deviceId)transportUrl.searchParams.set('device',deviceId);
-const {openRemote,recoverRemote,getLastDisconnect,remoteLines,requireReceiverIdentity,listReceiverDevices,bindReceiverDevice}=await import(transportUrl.href);
+const {openRemote:rawOpenRemote,recoverRemote,getLastDisconnect,remoteLines,requireReceiverIdentity,listReceiverDevices,bindReceiverDevice}=await import(transportUrl.href);
 
 
 import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
@@ -23,6 +23,7 @@ import {gzipSync,gunzipSync} from 'node:zlib';
 const port=Number(process.env.CODEX_WEB_PORT||47831);
 if(!Number.isInteger(port)||port<1||port>65535)throw Error('端口无效');
 const origin='http://127.0.0.1:'+port;
+const maxInlineMessageBytes=3*1024*1024;
 
 const deviceContexts=new Map();
 const hostDirectory=createDeviceDirectory(listReceiverDevices);
@@ -31,8 +32,119 @@ if(deviceId)bindReceiverDevice(deviceId);
 const stateRoot=new URL('./state/',import.meta.url);
 const stateDir=deviceScope?new URL('devices/'+deviceScope+'/',stateRoot):stateRoot;
 let orchestrator;
+const activeSessionStatuses=new Set(['running','waiting_approval','waiting_question']);
+const validSessionStatuses=new Set(['running','waiting_approval','waiting_question','completed','failed','cancelled']);
+const sessionStatuses=new Map();
+let attachedAttentionConnection=null,detachRemoteAttention=null;
+function emitSessionStatus(update){
+  if(!update||(update.agent!=='codex'&&update.agent!=='antigravity')||!validSessionStatuses.has(update.status))return;
+  const sessionId=typeof update.sessionId==='string'&&update.sessionId?update.sessionId:null;
+  const jobId=typeof update.jobId==='string'&&update.jobId?update.jobId:null;
+  if(!sessionId&&!jobId)return;
+  const key=update.agent+':'+(sessionId||jobId);
+  let prev=sessionStatuses.get(key);
+  if(sessionId&&jobId){
+    const byJobKey=update.agent+':'+jobId;
+    if(byJobKey!==key&&sessionStatuses.has(byJobKey)){
+      prev??=sessionStatuses.get(byJobKey);
+      sessionStatuses.delete(byJobKey);
+    }
+  }
+  const next={
+    agent:update.agent,
+    sessionId,
+    ...(jobId?{jobId}:prev?.jobId&&activeSessionStatuses.has(update.status)?{jobId:prev.jobId}:{}),
+    status:update.status,
+    title:update.title||prev?.title||'',
+    cwd:update.cwd||prev?.cwd||'',
+    updatedAt:Date.now()
+  };
+  if(prev&&prev.status===next.status&&prev.title===next.title&&prev.cwd===next.cwd&&prev.jobId===next.jobId)return;
+  sessionStatuses.set(key,next);
+  if(sessionStatuses.size>256){
+    for(const [entryKey,entry] of sessionStatuses){
+      if(!activeSessionStatuses.has(entry.status)){sessionStatuses.delete(entryKey);if(sessionStatuses.size<=256)break}
+    }
+  }
+  const payload='event: session-status\ndata: '+JSON.stringify(next)+'\n\n';
+  for(const res of directoryListeners){
+    if(res.writableNeedDrain){res.end();continue}
+    res.write(payload)
+  }
+}
+function attachRemoteAttention(remote){
+  if(!remote||typeof remote.followAttention!=='function')return;
+  const key=remote.connectionId||remote;
+  if(attachedAttentionConnection===key)return;
+  detachRemoteAttention?.();
+  attachedAttentionConnection=key;
+  detachRemoteAttention=remote.followAttention(update=>{
+    const current=sessionStatuses.get(update.agent+':'+update.sessionId);
+    if(current?.jobId&&activeSessionStatuses.has(current.status))return;
+    emitSessionStatus(update)
+  },items=>{
+    const present=new Set(items.filter(item=>item.agent==='antigravity').map(item=>item.sessionId));
+    for(const entry of sessionStatuses.values()){
+      if(entry.agent==='antigravity'&&!entry.jobId&&activeSessionStatuses.has(entry.status)&&!present.has(entry.sessionId)){
+        emitSessionStatus({...entry,status:'cancelled'})
+      }
+    }
+  });
+}
+async function openRemote(relay=false){
+  const remote=await rawOpenRemote(relay);
+  attachRemoteAttention(remote);
+  return remote
+}
+function sessionRunStatus(flags){
+  if(flags?.includes('waitingOnApproval'))return 'waiting_approval';
+  if(flags?.includes('waitingOnUserInput'))return 'waiting_question';
+  return 'running'
+}
+function trackCodexActivity(item){
+  if(!uuid.test(item.thread))return;
+  const previous=sessionStatuses.get('codex:'+item.thread);
+  if(previous?.jobId&&activeSessionStatuses.has(previous.status))return;
+  const flags=item.activeFlags||item.flags;
+  if(!flags&&previous&&activeSessionStatuses.has(previous.status))return;
+  emitSessionStatus({agent:'codex',sessionId:item.thread,status:sessionRunStatus(flags),
+    title:item.title||item.name,cwd:item.cwd})
+}
+let sessionMonitor;
+function monitorSessionStatuses(){
+  if(sessionMonitor||!deviceId)return;
+  sessionMonitor=(async()=>{
+    while(directoryListeners.size){
+      try{
+        const remote=await openRemote();
+        remote.startAttention?.();
+        const tracked=[...sessionStatuses.entries()].filter(([,entry])=>
+          entry.agent==='codex'&&entry.sessionId&&uuid.test(entry.sessionId)&&
+          activeSessionStatuses.has(entry.status)&&!entry.jobId);
+        // Reconcile active threads missed by the Host event stream, including
+        // turns that settled while the Remote connection was down.
+        for(let i=0;i<tracked.length&&directoryListeners.size;i+=4){
+          await Promise.allSettled(tracked.slice(i,i+4).map(async ([key,entry])=>{
+            const thread=entry.sessionId;
+            const record=remote.nativeCall
+              ?(await remote.nativeCall('thread/read',{threadId:thread,includeTurns:false})).thread
+              :JSON.parse(await command('timeout 15 python3 '+await runtimeDriver()+' --status '+thread));
+            if(record?.id!==thread||sessionStatuses.get(key)!==entry)return;
+            const state=record.status?.type;
+            if(state==='active'){
+              emitSessionStatus({...entry,status:sessionRunStatus(record.status.activeFlags)});
+            }else if(['idle','notLoaded','systemError','failed'].includes(state)){
+              emitSessionStatus({...entry,status:state==='systemError'||state==='failed'?'failed':'completed'});
+            }
+          }))
+        }
+      }catch{/* Retry on the next pass while a workbench is subscribed. */}
+      if(directoryListeners.size)await delay(5000,undefined,{ref:false})
+    }
+  })().finally(()=>{sessionMonitor=null;if(directoryListeners.size)monitorSessionStatuses()})
+}
 const observeTurn=(agent,job)=>orchestrator?.observe(agent,job).catch(error=>console.error('Orchestrator observation failed:',error.message));
-const antigravity=createAntigravity(openRemote,stateDir,job=>observeTurn('antigravity',job));
+const antigravity=createAntigravity(openRemote,stateDir,job=>observeTurn('antigravity',job),update=>emitSessionStatus(update));
 await mkdir(stateDir,{recursive:true});
 const cliTokenFile=new URL('orchestrator.token',stateRoot);
 if(!moduleUrl.searchParams.has('device')){
@@ -68,6 +180,20 @@ function notify(job){
   if(!job.thread)return;
   const requests=job.status==='waiting'?Object.values(job.inputRequests||{}).flat():[];
   const flag=requests.length?(requests.some(q=>q.commandReview||q.fileReview)?'waitingOnApproval':'waitingOnUserInput'):null;
+  const pushedStatus=job.status==='done'?'completed':job.status==='interrupted'?'cancelled':job.status==='error'?'failed':
+    flag==='waitingOnApproval'?'waiting_approval':flag==='waitingOnUserInput'?'waiting_question':
+    ['preparing','waiting'].includes(job.status)?'running':null;
+  if(pushedStatus){
+    emitSessionStatus({
+      agent:'codex',
+      sessionId:job.thread,
+      jobId:job.id,
+      status:pushedStatus,
+      title:(job.prompt||'').trim().slice(0,60)||'',
+      cwd:job.cwd||'',
+      updatedAt:Date.now()
+    });
+  }
   if((directoryWaitFlags.get(job.thread)||null)===flag)return;
   if(flag)directoryWaitFlags.set(job.thread,flag);
   else directoryWaitFlags.delete(job.thread);
@@ -528,6 +654,7 @@ async function nativeDirectory(call,mode,target){
   }
   const cursor=query.cursor||(['list','archived'].includes(mode)&&target!=='-'?target:null);
   if(cursor)params.cursor=cursor;
+  const previousStatuses=new Map(sessionStatuses);
   const [page,projects]=await Promise.all([
     call('thread/list',params),
     mode==='list'&&!cursor?nativeProjectList(call):null
@@ -541,7 +668,13 @@ async function nativeDirectory(call,mode,target){
       nativeRoots.set(project.id,project.roots)
     }
   }
-  result.items=page.data.map(t=>({thread:t.id,threadName:t.name||null,title:t.name||t.preview||'新聊天',cwd:t.cwd,updated:t.updatedAt,activeFlags:t.status?.type==='active'?t.status.activeFlags:undefined,projectId:nativeProjectId(t)}));
+  result.items=page.data.map(t=>{
+    const item={thread:t.id,threadName:t.name||null,title:t.name||t.preview||'新聊天',cwd:t.cwd,updated:t.updatedAt,
+      activeFlags:t.status?.type==='active'?t.status.activeFlags:undefined,projectId:nativeProjectId(t)};
+    const key='codex:'+t.id;
+    if(t.status?.type==='active'&&previousStatuses.get(key)===sessionStatuses.get(key))trackCodexActivity(item);
+    return item
+  });
   if(query.projectId)result.items=result.items.filter(item=>item.projectId===query.projectId);
   if(query.projectCwd)result.items=result.items.filter(item=>!item.projectId&&projectDirectoryKey(item.cwd)===projectDirectoryKey(query.projectCwd));
   return result
@@ -628,13 +761,6 @@ async function firstDirectoryPage(){
   hasLoadedDirectory=true;
   // Each HTTP response adds locally running threads to its own list.
   return {...page,items:[...page.items]}
-}
-function validImages(images){
-  if(!Array.isArray(images))return false;
-  const supported=/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
-  if(!images.every(url=>typeof url==='string'&&supported.test(url)))return false;
-  const total=images.reduce((sum,url)=>sum+Buffer.from(url.split(',')[1],'base64').length,0);
-  return total<=262144
 }
 function turnInput(text,images){
   return images.length?JSON.stringify([...(text?[{type:'text',text}]:[]),...images.map(url=>({type:'image',url}))]):text
@@ -1276,7 +1402,7 @@ async function submitCodex(body,verifiedWorkspace=false) {
   if(!['never','untrusted'].includes(approvalPolicy))throw apiError(400,'无效审批策略');
   if(collaborationMode!=null&&!['plan','default'].includes(collaborationMode))throw apiError(400,'无效的协作模式');
   if(!['read-only','workspace-write','danger-full-access','remote-workspace','ask-for-approval','auto-review','host-default'].includes(sandbox))throw apiError(400,'无效的沙箱模式');
-  if(!validImages(images))throw apiError(400,'仅支持总计 256 KiB 以内的 PNG、JPEG 和 WebP 图片');
+  if(!validImages(images))throw apiError(400,'仅支持总计 2 MiB 以内的 PNG、JPEG 和 WebP 图片');
   if(!uuid.test(id)||typeof prompt!=='string'||(!prompt.trim()&&!images.length)||Buffer.byteLength(prompt)>16000)throw apiError(400,'请输入不超过 16 KB 的消息');
   await requireReceiverIdentity();
   if(sandbox==='auto-review'&&deviceId&&(await openRemote()).nativeCall&&!(await models('')).canSetReviewer)
@@ -1373,7 +1499,29 @@ if(deviceId)orchestrator=await createOrchestrator({
       return nativeSteer((await openRemote()).nativeCall,job.thread,job.turn,randomUUID(),prompt,[])
     },
     async setGoal(threadId,objective,tokenBudget){
-      return (await openRemote()).nativeCall('thread/goal/set',{threadId,objective,tokenBudget:tokenBudget??null,origin:'user'})
+      const call=(await openRemote()).nativeCall;
+      if(!call)throw Error('主机不支持委派 Goal');
+      const result=await call('thread/goal/set',{threadId,objective,tokenBudget:tokenBudget??null,origin:'user'});
+      if(!result.goal)throw Error('主机未确认委派 Goal');
+      return result.goal
+    },
+    async getGoal(threadId,seedTurn){
+      const call=(await openRemote()).nativeCall;
+      const {goal}=await call('thread/goal/get',{threadId});
+      const status=goal?.status;
+      if(!status||status==='active'||status==='paused')return {status};
+      const {thread}=await call('thread/read',{threadId,includeTurns:true});
+      const turns=thread.turns||[],last=turns.at(-1);
+      if(last?.status==='inProgress')return {status,running:true};
+      const start=turns.findIndex(turn=>turn.id===seedTurn);
+      const items=(start<0?turns.slice(-1):turns.slice(start)).flatMap(turn=>turn.items||[]);
+      const answer=items.findLast(item=>item.type==='agentMessage'&&item.text)?.text;
+      return {status,outcome:{...(answer?{answer}:{}),
+        ...(items.length?{progress:{items:items.map(nativeActivity).filter(Boolean)}}:{})}}
+    },
+    async pauseGoal(threadId){
+      const call=(await openRemote()).nativeCall;
+      await call('thread/goal/set',{threadId,status:'paused',origin:'user'})
     },
     getTurnStatus:codexStatus,
     cancelTurn:interruptCodex,
@@ -1445,13 +1593,15 @@ export async function handleRequest(req,res,deviceName='所选设备'){
     if(deviceId&&req.method==='POST'&&req.url.startsWith('/api/antigravity/')){
       if(req.headers.origin!==origin||req.headers['content-type']!=='application/json')return json(403,{error:'无效请求来源'});
       const chunks=[];let size=0;
-      for await(const chunk of req){size+=chunk.length;if(size>450000)return json(413,{error:'消息过长'});chunks.push(chunk)}
-      try{return json(200,await antigravity(req.url.slice('/api/antigravity/'.length),JSON.parse(Buffer.concat(chunks))))}
+      const action=req.url.slice('/api/antigravity/'.length);
+      const limit=action==='submit'?maxInlineMessageBytes:450000;
+      for await(const chunk of req){size+=chunk.length;if(size>limit)return json(413,{error:'消息过长'});chunks.push(chunk)}
+      try{return json(200,await antigravity(action,JSON.parse(Buffer.concat(chunks))))}
       catch(error){return json(error.httpStatus||400,{error:error.message})}
     }
     if(req.method==='POST'&&req.url==='/api/resume'){
       if(!deviceId||req.headers.origin!==origin)return json(403,{error:'无效请求来源'});
-      const recovered=await recoverRemote();return json(200,{connected:true,...recovered})
+      const recovered=await recoverRemote();await openRemote();return json(200,{connected:true,...recovered})
     }
     if(req.method==='POST'&&req.url==='/api/devices'){
       if(req.headers.origin!==origin)return json(403,{error:'无效请求来源'});
@@ -1459,11 +1609,24 @@ export async function handleRequest(req,res,deviceName='所选设备'){
     }
     if(req.method==='GET'&&req.url==='/api/directory-events'){
       if(req.headers['sec-fetch-site']!=='same-origin')return json(403,{error:'无效订阅'});
-      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
+      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});
       if(deviceId)res.write(deviceNameEvent(deviceName));
-      const missed=req.headers['last-event-id']&&req.headers['last-event-id']!==directoryRevision;
+      const hadCursor=typeof req.headers['last-event-id']==='string'&&req.headers['last-event-id'].length>0;
+      const missed=hadCursor&&req.headers['last-event-id']!==directoryRevision;
       res.write('retry: 3000\nid: '+directoryRevision+'\ndata: '+(missed?'changed':'ready')+'\n\n');
-      directoryListeners.add(res);res.once('close',()=>directoryListeners.delete(res));return
+      for(const status of sessionStatuses.values()){
+        if(activeSessionStatuses.has(status.status)||hadCursor){
+          res.write('event: session-status\ndata: '+JSON.stringify(status)+'\n\n')
+        }
+      }
+      directoryListeners.add(res);
+      const heartbeat=setInterval(()=>{
+        if(res.writableNeedDrain)res.end();
+        else res.write(': heartbeat\n\n')
+      },15000);
+      res.once('close',()=>{clearInterval(heartbeat);directoryListeners.delete(res)});
+      monitorSessionStatuses();
+      return
     }
     if(req.method==='GET'&&req.url.startsWith('/api/thread-events/')){
       const thread=req.url.slice('/api/thread-events/'.length);
@@ -1582,9 +1745,44 @@ export async function handleRequest(req,res,deviceName='所选设备'){
     }
     if(req.method==='POST'&&req.url==='/api/active-threads'){
       if(req.headers.origin!==origin)return json(403,{error:'无效请求来源'});
+      const remote=deviceId?await openRemote():null;
+      if(remote?.nativeCall){
+        const items=new Map();
+        for(const item of sessionStatuses.values()){
+          if(item.agent!=='codex'||!activeSessionStatuses.has(item.status))continue;
+          if(!item.sessionId)continue;
+          items.set(item.sessionId,{
+            thread:item.sessionId,
+            title:item.title||'Codex 任务',
+            cwd:item.cwd||'',
+            running:true,
+            active:true,
+            activeFlags:item.status==='waiting_approval'?['waitingOnApproval']:item.status==='waiting_question'?['waitingOnUserInput']:[]
+          });
+        }
+        for(const job of liveJobs.values()){
+          if(!job.thread||!['preparing','waiting'].includes(job.status))continue;
+          const flag=directoryWaitFlags.get(job.thread);
+          const existing=items.get(job.thread);
+          items.set(job.thread,{
+            thread:job.thread,
+            title:existing?.title||(job.prompt||'').trim().slice(0,60)||'Codex 任务',
+            cwd:job.cwd||existing?.cwd||'',
+            running:true,
+            active:true,
+            activeFlags:flag?[flag]:(existing?.activeFlags||[])
+          });
+        }
+        return json(200,{items:[...items.values()]})
+      }
+      const previousStatuses=new Map(sessionStatuses);
       const path=await runtimeDriver();
       const result=JSON.parse(await readRemote('timeout 35 python3 '+path+' --active-threads'));
       if(!Array.isArray(result.items))return json(503,{error:'主机没有返回活动会话目录'});
+      for(const item of result.items){
+        const key='codex:'+item.thread;
+        if(item.active===true&&previousStatuses.get(key)===sessionStatuses.get(key))trackCodexActivity(item)
+      }
       return json(200,result)
     }
     if(req.method==='POST'&&req.url?.startsWith('/api/thread-activity/')){
@@ -1979,6 +2177,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       }
       const activeTurn=()=>Array.from(liveJobs.values()).find(job=>job.thread===thread&&job.turn&&job.status==='waiting');
       const before=thread&&activeTurn();
+      const previousStatus=thread&&sessionStatuses.get('codex:'+thread);
       let data;
       if(before&&freshInputs.has(before.id)){
         data={thread,name:before.title,cwd:before.cwd,messages:[{role:'user',turn:before.turn,...freshInputs.get(before.id)}]}
@@ -2006,7 +2205,9 @@ export async function handleRequest(req,res,deviceName='所选设备'){
         if(live){
           data.pending=live.id;data.turn=live.turn;
           data.messages=data.messages.filter(m=>m.turn!==live.turn||m.role==='user')
-        }else if(!data.activeTurn){
+        }else if(data.activeTurn){
+          if(previousStatus===sessionStatuses.get('codex:'+thread))trackCodexActivity(data)
+        }else{
           data.parent=await historyParent(thread,data.cwd)
         }
       }
@@ -2024,7 +2225,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       const shared=req.url.startsWith('/api/thread-steer/'),id=req.url.split('/').at(-1);
       if(!uuid.test(id))return json(400,{error:'无效任务'});
       const job=shared?null:liveJobs.get(id);
-      const chunks=[];let size=0;for await(const c of req){size+=c.length;if(size>450000)return json(413,{error:'输入过长'});chunks.push(c)}
+      const chunks=[];let size=0;for await(const c of req){size+=c.length;if(size>maxInlineMessageBytes)return json(413,{error:'输入过长'});chunks.push(c)}
       const {text,images=[],request,turn}=JSON.parse(Buffer.concat(chunks));
       if(!uuid.test(request)||!uuid.test(turn)||!validImages(images)||typeof text!=='string'||(!text.trim()&&!images.length)||Buffer.byteLength(text)>16000)return json(400,{error:'无效补充要求'});
       if(!shared&&(!job||job.status!=='waiting'||job.turn!==turn))return json(409,{error:'这轮任务已经结束'});
@@ -2090,7 +2291,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
     if(req.method==='POST' && req.url==='/api/turn'){
       if(req.headers.origin!==origin || req.headers['content-type']!=='application/json')return json(403,{error:'无效请求来源'});
       const chunks=[];let length=0;
-      for await(const chunk of req){length+=chunk.length;if(length>450000)return json(413,{error:'消息过长'});chunks.push(chunk)}
+      for await(const chunk of req){length+=chunk.length;if(length>maxInlineMessageBytes)return json(413,{error:'消息过长'});chunks.push(chunk)}
       const result=await submitCodex(JSON.parse(Buffer.concat(chunks)));
       return json(result.created?202:200,{id:result.id})
     }

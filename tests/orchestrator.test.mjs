@@ -11,7 +11,7 @@ import {createOrchestrator} from '../apps/receiver/src/orchestrator.mts';
 const cwd='C:\\Repo',from={agent:'antigravity',cwd,sessionId:'source'};
 const request={from,to:{agent:'codex'},objective:'检查测试',prompt:'运行测试'};
 const block=agent=>'回复\n```orchestrator-dispatch\n'+JSON.stringify({toAgent:agent,objective:'review',prompt:'review'})+'\n```';
-async function fixture(t) {
+async function fixture(t,goal={}) {
   const stateDir=await mkdtemp(join(tmpdir(),'orchestrator-')),jobs=new Map(),starts=[],answers=[],events=[];
   let threads=[],busy=false,engine;
   function start(data,agent) {
@@ -30,11 +30,12 @@ async function fixture(t) {
     codexBridge:{
       sessions:()=>threads,startTurn:data=>start(data,'codex'),getTurnStatus:status,
       cancelTurn:id=>{status(id).status='interrupted'},
-      answerApproval:(id,token,decision)=>{answers.push({id,token,decision});delete status(id).approval}
+      answerApproval:(id,token,decision)=>{answers.push({id,token,decision});delete status(id).approval},
+      ...goal
     },
     antigravity:async(action,body)=>{
       if(action==='submit'){assert.equal(body.queue,true);return start({...body,sessionId:body.session},'antigravity')}
-      if(action==='sessions')return {items:[{conversationId:from.sessionId,cwd}]};
+      if(action==='sessions')return {items:[{conversationId:from.sessionId,cwd},{conversationId:'different-source',cwd}]};
       if(action==='status')return status(body.id);
       if(action==='stop'){status(body.id).status='stopped';return}
       assert.fail(action);
@@ -45,7 +46,8 @@ async function fixture(t) {
     record:id=>engine.list().records.find(r=>r.id===id),
     async auto(){await engine.policy({mode:'auto'})},
     async restart(){await engine.close();engine=await createOrchestrator(config)},
-    busy:value=>{busy=value},archive:()=>{threads=[]}};
+    busy:value=>{busy=value},archive:()=>{threads=[]},
+    existingCodex:(sessionId)=>threads.push({agent:'codex',cwd,sessionId})};
 }
 
 test('AGY delegates to Codex and receives a bounded structured result on the original session',async t=>{
@@ -73,6 +75,36 @@ test('old orchestration state inherits the Codex permission default',async t=>{
   await f.e.policy({maxHops:6});
   await f.restart();
   assert.deepEqual(f.e.list().policy,{...old,maxDepth:1,maxThreads:4,defaultOnBusy:'interrupt',defaultUseGoal:true,maxHops:6,codexPermission:'danger-full-access'});
+});
+
+test('active Goal survives completed seed turn and restart until the host reports convergence',async t=>{
+  let host={status:'active'},sets=0;
+  const f=await fixture(t,{setGoal:async()=>{sets++},getGoal:async()=>host});await f.auto();
+  const {id}=await f.e.dispatch({...request,useGoal:true});await f.e.tick();
+  const job=f.jobs.get(f.record(id).targetJobId);
+  await f.e.tick();assert.equal(f.record(id).goalStatus,'active');
+  Object.assign(job,{status:'done',answer:'初次回复'});await f.e.tick();
+  assert.equal(f.record(id).status,'running');assert.equal(f.record(id).returnJobId,undefined);
+  await f.restart();
+  for(const state of [{status:null},{status:'paused'},{status:'complete',running:true}]){
+    host=state;await f.e.tick();assert.equal(f.record(id).status,'running')
+  }
+  host={status:'complete',outcome:{answer:'续轮结果',progress:{items:[{type:'fileChange',changes:[{path:'src/result.ts'}]}]}}};
+  await f.e.tick();await f.e.tick();
+  assert.equal(sets,1);assert.equal(f.starts.length,2);
+  assert.equal(JSON.parse(f.starts[1].prompt.split('\n')[1]).answer,'续轮结果');
+  assert.deepEqual(f.record(id).changedFiles,['src/result.ts']);
+});
+
+test('Goal terminal statuses and an unsupported Goal both allow the normal return',async t=>{
+  for(const terminal of ['blocked','budgetLimited','usage_limited','failed','cancelled',null]){
+    const f=await fixture(t,{setGoal:async()=>{if(!terminal)throw Error('unsupported')},
+      getGoal:async()=>({status:terminal})});await f.auto();
+    const {id}=await f.e.dispatch({...request,useGoal:true});await f.e.tick();
+    f.jobs.get(f.record(id).targetJobId).status='done';
+    await f.e.tick();assert.equal(f.record(id).status,'returning',String(terminal));
+    assert.equal(f.record(id).goalStatus,terminal==='budgetLimited'?'budget_limited':terminal)
+  }
 });
 
 test('Codex delegation applies the selected permission to outbound and return turns',async t=>{
@@ -116,6 +148,27 @@ test('normalized workspace binding is reused across restart and replaced after a
   assert.equal(await submit('c:/repo/./'),first);
   assert.equal(f.e.list().bindings.length,1);
   f.archive();assert.notEqual(await submit(cwd),first);
+});
+
+test('Codex delegates use owned sessions scoped to the source and only open ordinary sessions explicitly',async t=>{
+  const f=await fixture(t);await f.auto();
+  const ordinary=randomUUID();f.existingCodex(ordinary);
+  async function finish(body){
+    const {id}=await f.e.dispatch({...request,autoReturn:false,useGoal:false,...body});
+    await f.e.tick();
+    const job=f.jobs.get(f.record(id).targetJobId);
+    job.status='done';await f.e.tick();
+    return job.session
+  }
+  assert.equal(await finish({to:{agent:'codex',sessionId:ordinary}}),ordinary);
+  assert.equal(f.e.list().bindings.length,0);
+  const first=await finish({});
+  assert.notEqual(first,ordinary);
+  const other=await finish({from:{...from,sessionId:'different-source'}});
+  assert.notEqual(other,first);assert.notEqual(other,ordinary);
+  await f.restart();
+  assert.equal(await finish({}),first);
+  assert.equal(await finish({from:{...from,sessionId:'different-source'}}),other);
 });
 
 test('confirm, reject and stale approvals never launch extra turns',async t=>{

@@ -28,3 +28,7 @@ __pycache__/
 /web/follow-events.py
 /web/thread-api.py
 /web/dictation.ps1
+
+/host/daemon.mjs
+/host/daemon.mjs.map
+/host/config.json

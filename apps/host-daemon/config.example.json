@@ -1,0 +1,12 @@
+{
+  "serverUrl": "https://dsh.r2049.cn",
+  "dataDir": "~/.codex-remote-host",
+  "logLevel": "info",
+  "forceRelay": false,
+  "detachedApprovalGraceSec": 300,
+  "codex": { "enabled": true },
+  "antigravity": { "enabled": true },
+  "acpBackends": [],
+  "loopback": { "ports": [] },
+  "terminal": { "enabled": false }
+}

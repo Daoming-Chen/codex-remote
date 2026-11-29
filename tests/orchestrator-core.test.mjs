@@ -109,7 +109,7 @@ test('SessionMailbox supports interrupt-first, steer, queue and operationId idem
 
 test('disjoint writePaths run Codex workers in parallel while overlapping writePaths queue with blockedByDispatchId',async t=>{
   const {engine,jobs,starts,record}=await makeOrchestrator(t);
-  await engine.policy({mode:'auto',maxThreads:3,singleWriterLock:true});
+  await engine.policy({mode:'auto',maxThreads:3,singleWriterLock:true,defaultUseGoal:false});
 
   const a=await engine.dispatch({from,to:{agent:'codex'},objective:'slice A',prompt:'edit A',writePaths:['packages/a'],autoReturn:false});
   const b=await engine.dispatch({from,to:{agent:'codex'},objective:'slice B',prompt:'edit B',writePaths:['packages/b'],autoReturn:false});

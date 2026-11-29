@@ -648,10 +648,13 @@ def main():
                 params["cursor"] = cursor
             print(json.dumps({"items":sorted(items.values(),key=lambda item:item["updated"],reverse=True)}))
             return
-        if sys.argv[1] == "--activity":
+        if sys.argv[1] in ("--activity", "--status"):
             thread_id = str(uuid.UUID(sys.argv[2]))
             record = client.call("thread/read", {"threadId":thread_id,"includeTurns":False})["thread"]
             if record["id"] != thread_id: raise ValueError("会话 ID 不一致")
+            if sys.argv[1] == "--status":
+                print(json.dumps({"id":thread_id,"status":record.get("status")}))
+                return
             try:
                 page = client.call("thread/turns/list", {"threadId":thread_id, "limit":1,
                                    "sortDirection":"desc", "itemsView":"notLoaded"})

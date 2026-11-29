@@ -8,11 +8,221 @@ import { searchDirectoryFiles } from '../apps/workbench/src/PanelSearch.ts';
 import {fileChunks, fileMime, filePreview, filePreviewLimit} from '../apps/receiver/src/project-file-content.mts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Route } from 'playwright-core';
+import { chromium, type Page, type Route } from 'playwright-core';
+
+const cacheScope='47'.repeat(32),cacheOrigin='http://localhost:49029',cacheBase='/devices/'+cacheScope;
+const browserOptions=()=>process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'};
+type StoredSession={index:{sizeBytes:number;hasLocalUnsent:boolean},body?:Record<string,any>,local?:Record<string,any>};
+async function storedSession(page:Page,scope:string,id:string):Promise<StoredSession|null>{
+  return page.evaluate(async ({scope,id})=>{
+    const parts=await (window as any).WorkbenchComponents.openChatStore().read(scope,id);
+    return parts
+  },{scope,id})
+}
+async function waitForStored<T>(read:()=>Promise<T>,ready:(value:T)=>boolean,timeout=8000){
+  const end=Date.now()+timeout;
+  for(;;){
+    const value=await read();
+    if(ready(value))return value;
+    assert(Date.now()<end,'IndexedDB write did not reach the expected state');
+    await new Promise(resolve=>setTimeout(resolve,25))
+  }
+}
+async function storageRoutes(page:Page,history:(thread:string)=>unknown=()=>({messages:[]})){
+  const assets=fileURLToPath(new URL('../web/',import.meta.url));
+  await page.route(cacheOrigin+'/**',async route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path===cacheBase+'/')return route.fulfill({contentType:'text/html',body:renderWorkbenchPage(await readFile(join(assets,'index.html'),'utf8'),
+      {deviceName:'主机',scope:cacheScope,version:'0123456789abcdef',dictationEngine:'browser'})});
+    if(path.endsWith('/threads')){
+      const {thread}=route.request().postDataJSON();
+      if(thread)return route.fulfill({json:history(thread)});
+    }
+    if(path.endsWith('/antigravity/history'))return route.fulfill({json:{messages:[],running:false}});
+    if(path.endsWith('/antigravity/status'))return route.abort();
+    if(path.includes('/api/'))return route.fulfill({json:{items:[],projects:[{id:'project',name:'缓存测试项目',roots:['/project']}],models:[]}});
+    return route.fulfill({path:join(assets,path)})
+  });
+}
+
+test('legacy chat bodies and old Antigravity records migrate to IndexedDB before source keys are deleted',async()=>{
+  const browser=await chromium.launch(browserOptions());
+  try{
+    const page=await browser.newPage({serviceWorkers:'block'});
+    const prefix='receiver:'+cacheScope+':';
+    const otherScope='83'.repeat(32);
+    await page.addInitScript(({prefix,otherScope})=>{
+      if(localStorage.getItem(prefix+'tim-ser-chats-v2'))return;
+      const image='data:image/png;base64,'+'A'.repeat(80000);
+      localStorage.setItem(prefix+'tim-ser-chats-v2',JSON.stringify({active:'local',chatStorage:1,modelCatalog:{models:['legacy']}}));
+      localStorage.setItem(prefix+'tim-ser-chat-record:local',JSON.stringify({id:'local',title:'旧草稿',draft:'保留文本',files:[{name:'keep.png',url:image}],messages:[
+        {role:'assistant',text:'历史正文'+'.'.repeat(500000)}
+      ]}));
+      localStorage.setItem(prefix+'antigravity:chats',JSON.stringify([{id:'agy-old',session:'agy-session',cwd:'/project',title:'旧 Antigravity',
+        messages:[{role:'user',text:'历史小图',images:[image]}]}]));
+      localStorage.setItem(prefix+'tim-ser-local-chat-v1',JSON.stringify({messages:[{role:'user',text:'最早的本地消息'}]}));
+      localStorage.setItem('receiver:'+otherScope+':tim-ser-chat-record:local',JSON.stringify({id:'local',title:'另一设备',
+        messages:[{role:'user',text:'另一设备的独占记录'}]}));
+    },{prefix,otherScope});
+    await storageRoutes(page);await page.goto(cacheOrigin+cacheBase+'/');
+    await page.waitForFunction(prefix=>['tim-ser-chat-record:local','tim-ser-local-chat-v1','antigravity:chats'].every(key=>localStorage.getItem(prefix+key)===null),prefix);
+    const migrated=await storedSession(page,cacheScope,'local'),agy=await storedSession(page,cacheScope,'agy-old');
+    assert.equal(migrated?.local?.files[0].name,'keep.png');
+    assert.equal(migrated?.local?.messages[0].text.length,500004);
+    assert.equal(agy?.body?.messages[0].images[0].length,80022);
+    assert.equal((await storedSession(page,cacheScope,'legacy-local'))?.local?.messages[0].text,'最早的本地消息');
+    await page.waitForFunction(scope=>localStorage.getItem('receiver:'+scope+':tim-ser-chat-record:local')===null,otherScope);
+    assert.equal((await storedSession(page,otherScope,'local'))?.local?.messages[0].text,'另一设备的独占记录');
+    await page.reload();
+    await page.getByRole('button',{name:'查看keep.png'}).waitFor({timeout:6000});
+    assert.equal(await page.locator('#prompt').inputValue(),'保留文本');
+    assert(await page.evaluate(prefix=>!JSON.parse(localStorage.getItem(prefix+'tim-ser-chats-v2')!).modelCatalog,prefix));
+  }finally{await browser.close()}
+});
+
+test('sixteen large host chats leave localStorage light and truncate only cached diffs',async()=>{
+  const browser=await chromium.launch(browserOptions());
+  try{
+    const page=await browser.newPage({viewport:{width:1280,height:900},serviceWorkers:'block'});
+    const prefix='receiver:'+cacheScope+':';
+    const chats=Array.from({length:16},(_,i)=>({id:'cache-'+i,thread:'10000000-0000-4000-8000-'+String(i+50).padStart(12,'0'),
+      cwd:'/project',title:'缓存会话 '+i,updated:i+1,files:[],messages:[]}));
+    await page.addInitScript(({prefix,chats})=>{
+      if(!localStorage.getItem(prefix+'tim-ser-chats-v2'))localStorage.setItem(prefix+'tim-ser-chats-v2',JSON.stringify({active:chats[0].id,chats}));
+    },{prefix,chats});
+    const diff='+'+'a'.repeat(500000);
+    await storageRoutes(page,thread=>{
+      const chat=chats.find(c=>c.thread===thread)!;
+      const items=[{id:'exec',type:'commandExecution',command:'check',output:'x'.repeat(16384),status:'completed'},
+        {id:'diff',type:'fileChange',changes:[{path:'/project/file.ts',diff}],status:'completed'}];
+      const images=Array.from({length:chat===chats.at(-1)?7:1},()=> 'data:image/png;base64,'+'A'.repeat(80000));
+      return {thread,cwd:chat.cwd,name:chat.title,messages:[{role:'user',turn:'turn',text:'历史小图',images},{role:'activity',turn:'turn',items},
+        {role:'assistant',turn:'turn',text:'正文 '+chat.title}]}
+    });
+    await page.goto(cacheOrigin+cacheBase+'/');
+    const sidebar=page.locator('#side');
+    await page.locator('#messages').getByText('正文 缓存会话 0',{exact:true}).waitFor();
+    const expand=sidebar.getByRole('button',{name:'展开显示'});
+    if(await expand.count())await expand.click();
+    for(const [i,chat] of chats.entries()){
+      if(i)await sidebar.getByRole('button',{name:new RegExp('^'+chat.title+'，')}).click();
+      await page.locator('#messages').getByText('正文 '+chat.title,{exact:true}).waitFor();
+    }
+    await page.locator('#prompt').fill('缓存迁移后的草稿');
+    const last=chats.at(-1)!;
+    const stored=await waitForStored(()=>storedSession(page,cacheScope,last.id),row=>!!row?.body?.messages?.length);
+    assert.equal((await storedSession(page,cacheScope,chats[0].id))?.body?.messages[0].images.length,1);
+    assert.equal(stored?.body?.messages[0].images.length,0);
+    assert.equal(stored?.body?.messages[0].cachedImagesOmitted,7);
+    assert.equal(stored?.body?.messages[1].items[0].output.length,16384);
+    assert.equal(stored?.body?.messages[1].items[1].changes[0].diff.length,65536);
+    assert.equal(stored?.body?.messages[1].items[1].changes[0].diffTruncated,true);
+    assert(await page.evaluate(()=>Object.entries(localStorage).reduce((n,[key,value])=>n+(key.length+value.length)*2,0)<512*1024));
+    assert.equal(await page.getByText(/浏览器存储已满/).count(),0);
+    await page.reload();await page.locator('#messages').getByText('正文 '+last.title,{exact:true}).waitFor();
+    assert.equal(await page.locator('#prompt').inputValue(),'缓存迁移后的草稿');
+  }finally{await browser.close()}
+});
+
+for(const limit of ['count','bytes'])test('cache '+limit+' budget evicts archived and older bodies while protecting active and unsent sessions',async()=>{
+  const browser=await chromium.launch(browserOptions());
+  try{
+    const page=await browser.newPage({serviceWorkers:'block'});
+    const prefix='receiver:'+cacheScope+':';
+    await page.addInitScript(({prefix,limit})=>{
+      (window as any).__codexRemoteStorageTest=limit==='count'?{maxSessions:4}:{maxBytes:150*1024};
+      if(localStorage.getItem(prefix+'tim-ser-chats-v2'))return;
+      const chats=['active','old','new','archived','draft','queue'].map((id,i)=>({id,title:id,thread:'host-'+id,
+        updated:i+1,archived:id==='archived',draft:id==='draft'?'待发送内容':'',files:id==='draft'?[{name:'keep.txt',text:'本地附件'}]:[],
+        agyQueue:id==='queue'?[{id:'queued',text:'需要保留'}]:[],messages:[{role:'assistant',text:id+'x'.repeat(32*1024)}]}));
+      localStorage.setItem(prefix+'tim-ser-chats-v2',JSON.stringify({active:'active',chats}));
+    },{prefix,limit});
+    await storageRoutes(page,thread=>({thread,messages:[{role:'assistant',text:'active'+'x'.repeat(32*1024)}]}));
+    await page.goto(cacheOrigin+cacheBase+'/');
+    await waitForStored(()=>page.evaluate(async scope=>{
+      const store=(window as any).WorkbenchComponents.openChatStore();
+      const rows=await store.list(scope);
+      return rows.length===6&&rows.filter((row:any)=>row.sizeBytes>0).length===4
+    },cacheScope),ready=>ready);
+    for(const id of ['old','archived']){
+      const row=await storedSession(page,cacheScope,id);
+      assert(row);assert.equal(row.body,undefined)
+    }
+    for(const id of ['active','new','draft','queue'])assert((await storedSession(page,cacheScope,id))?.body);
+    assert.equal((await storedSession(page,cacheScope,'draft'))?.local?.files[0].name,'keep.txt');
+    assert.equal((await storedSession(page,cacheScope,'queue'))?.local?.agyQueue[0].text,'需要保留');
+    assert.equal(await page.evaluate(prefix=>localStorage.getItem(prefix+'tim-ser-chat-draft:draft'),prefix),'待发送内容');
+  }finally{await browser.close()}
+});
+
+test('a failed history cache write does not interrupt independent draft saving',async()=>{
+  const browser=await chromium.launch(browserOptions());
+  try{
+    const page=await browser.newPage({serviceWorkers:'block'});
+    const prefix='receiver:'+cacheScope+':';
+    await page.addInitScript(prefix=>{
+      (window as any).__codexRemoteStorageTest={failCacheWrites:true};
+      if(!localStorage.getItem(prefix+'tim-ser-chats-v2'))localStorage.setItem(prefix+'tim-ser-chats-v2',JSON.stringify({
+        active:'active',chats:[{id:'active',thread:'cached-thread',cwd:'/project',title:'缓存失败',files:[],messages:[]}]
+      }))
+    },prefix);
+    await storageRoutes(page,thread=>({thread,cwd:'/project',messages:[{role:'assistant',text:'正文仍可查看'}]}));
+    await page.goto(cacheOrigin+cacheBase+'/');
+    await page.locator('#messages').getByText('正文仍可查看').waitFor();
+    await page.locator('#prompt').fill('独立保存草稿');
+    assert.equal(await page.evaluate(prefix=>localStorage.getItem(prefix+'tim-ser-chat-draft:active'),prefix),'独立保存草稿');
+    assert.equal((await storedSession(page,cacheScope,'active'))?.body,undefined);
+    assert.equal(await page.getByText(/浏览器存储已满|草稿暂时无法保存|附件暂时无法保存/).count(),0);
+    await page.reload();await page.locator('#messages').getByText('正文仍可查看').waitFor();
+    assert.equal(await page.locator('#prompt').inputValue(),'独立保存草稿');
+  }finally{await browser.close()}
+});
+
+test('a draft typed during IndexedDB hydration wins over the cached snapshot',async()=>{
+  const browser=await chromium.launch(browserOptions());
+  try{
+    const page=await browser.newPage({serviceWorkers:'block'});
+    const prefix='receiver:'+cacheScope+':';
+    await page.addInitScript(prefix=>{
+      (window as any).__codexRemoteStorageTest={readDelayMs:800};
+      if(!localStorage.getItem(prefix+'tim-ser-chats-v2'))localStorage.setItem(prefix+'tim-ser-chats-v2',JSON.stringify({
+        active:'active',chats:[{id:'active',thread:'cached-thread',cwd:'/project',title:'水合测试',
+          draft:'旧草稿',files:[{name:'keep.txt',text:'附件内容'}],messages:[{role:'assistant',text:'缓存正文'}]}]
+      }))
+    },prefix);
+    await storageRoutes(page,thread=>({thread,cwd:'/project',messages:[{role:'assistant',text:'主机最新正文'}]}));
+    await page.goto(cacheOrigin+cacheBase+'/',{waitUntil:'domcontentloaded'});
+    await page.locator('#prompt').fill('启动时立即输入');
+    await page.locator('#messages').getByText('主机最新正文').waitFor();
+    assert.equal(await page.locator('#prompt').inputValue(),'启动时立即输入');
+    assert.equal(await page.evaluate(prefix=>localStorage.getItem(prefix+'tim-ser-chat-draft:active'),prefix),'启动时立即输入');
+    await page.locator('#attachment').getByText('keep.txt').waitFor();
+  }finally{await browser.close()}
+});
+
+test('IndexedDB disabled leaves legacy records intact and the text composer usable',async()=>{
+  const browser=await chromium.launch(browserOptions());
+  try{
+    const page=await browser.newPage({serviceWorkers:'block'});
+    const prefix='receiver:'+cacheScope+':';
+    await page.addInitScript(prefix=>{
+      Object.defineProperty(window,'indexedDB',{get(){throw new DOMException('Blocked','SecurityError')}});
+      localStorage.setItem(prefix+'tim-ser-chats-v2',JSON.stringify({active:'legacy',chatStorage:1}));
+      localStorage.setItem(prefix+'tim-ser-chat-record:legacy',JSON.stringify({
+        id:'legacy',title:'旧数据',files:[],messages:[{role:'assistant',text:'旧数据仍可读取'}]}));
+    },prefix);
+    await storageRoutes(page);
+    await page.goto(cacheOrigin+cacheBase+'/');
+    await page.locator('#messages').getByText('旧数据仍可读取').waitFor();
+    await page.locator('#prompt').fill('仍可独立保存草稿');
+    assert(await page.evaluate(prefix=>localStorage.getItem(prefix+'tim-ser-chat-record:legacy')&&
+      localStorage.getItem(prefix+'tim-ser-chat-draft:legacy')==='仍可独立保存草稿',prefix));
+  }finally{await browser.close()}
+});
 
 test('mobile chat confines wide history and preserves local horizontal scrolling',async()=>{
   const browser=await chromium.launch(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'});
@@ -28,13 +238,14 @@ test('mobile chat confines wide history and preserves local horizontal scrolling
     const messages=[
       {role:'user',turn,text:token},
       {role:'activity',turn,items:[{id:'wide-command',type:'commandExecution',command:'cat '+longPath,output:longPath,status:'completed'}]},
-      {role:'assistant',turn,turnDurationMs:1200,text:'宽内容回归\n\n'+
+      {role:'assistant',turn,turnDurationMs:1200,changedFiles:['src/preview.ts','/project/src/preview.ts','README.md'],text:'宽内容回归\n\n'+
+        '[绝对 Markdown](file:///project/docs/guide.md) 和 [相对 Markdown](docs/guide.md)\n\n'+
         '\x60'+longPath+'\x60\n\n<https://example.test/'+token+'>\n\n'+
         fence+'text\n'+longPath+'\n'+fence+'\n\n'+table}
     ];
     const record={id:'wide-dispatch',chainId:'wide-dispatch',objective:longPath,status:'waiting_approval',
       createdAt:1700000000000,from:{agent:'codex',cwd,sessionId:thread},to:{agent:'antigravity',cwd},
-      approval:{title:'确认长路径',detail:longPath,canAnswer:false}};
+      approval:{title:'确认长路径',detail:longPath,canAnswer:false},changedFiles:['src/preview.ts','/project/src/preview.ts']};
     await page.addInitScript(({scope,thread,cwd,messages})=>{
       const chat={id:thread,thread,cwd,title:'宽内容回归',draft:'',files:[],messages};
       localStorage.setItem('receiver:'+scope+':tim-ser-chats-v2',JSON.stringify({active:chat.id,chats:[chat]}))
@@ -44,9 +255,14 @@ test('mobile chat confines wide history and preserves local horizontal scrolling
       if(path===base+'/')return route.fulfill({contentType:'text/html',body:renderWorkbenchPage(await readFile(join(assets,'index.html'),'utf8'),
         {deviceName:'主机',scope,version:'0123456789abcdef',dictationEngine:'browser'})});
       if(path.endsWith('/orchestrator/list'))return route.fulfill({json:{records:[record]}});
+      if(path.endsWith('/api/project-files'))return route.fulfill({json:{root:cwd,files:[]}});
+      if(path.endsWith('/api/project-file-snapshot')){
+        const {path:filename}=route.request().postDataJSON();
+        return route.fulfill({json:{text:filename.endsWith('.md')?'# 全屏说明':'export const preview = true;'}})
+      }
       if(path.endsWith('/threads')&&route.request().postDataJSON()?.thread===thread)
         return route.fulfill({json:{thread,cwd,messages}});
-      if(path.includes('/api/'))return route.fulfill({json:{items:[],projects:[],models:[]}});
+      if(path.includes('/api/'))return route.fulfill({json:{items:[],projects:[{id:'project',name:'Project',roots:[cwd]}],models:[]}});
       return route.fulfill({path:join(assets,path)});
     });
     await page.goto(origin+base+'/');
@@ -65,6 +281,14 @@ test('mobile chat confines wide history and preserves local horizontal scrolling
       assert.deepEqual(dimensions,{overflowX:'hidden',scrollLeft:0,fits:true});
     }
     await assertViewportLocked();
+    for(const label of ['绝对 Markdown','相对 Markdown']){
+      await transcript.getByRole('link',{name:label,exact:true}).click();
+      const reader=page.getByRole('dialog',{name:'guide.md'});
+      await reader.getByRole('heading',{name:'全屏说明'}).waitFor();
+      assert((await reader.boundingBox())!.width>=390);
+      await reader.getByRole('button',{name:'关闭阅读'}).click();
+      await reader.waitFor({state:'hidden'});
+    }
     assert.equal(await disclosure.getAttribute('aria-expanded'),'false');
     await disclosure.click();
     await transcript.locator('.timeline summary').click();
@@ -79,6 +303,16 @@ test('mobile chat confines wide history and preserves local horizontal scrolling
       assert.deepEqual(scroll,{overflowX:'auto',scrolls:true},selector);
     }
     await assertViewportLocked();
+    const workerFiles=card.locator('.changed-files-card');
+    await workerFiles.getByText('改动文件 · 1',{exact:true}).click();
+    assert.equal(await workerFiles.getByRole('button',{name:'preview.ts',exact:true}).count(),1);
+    const turnFiles=transcript.locator('.changed-files-card');
+    await turnFiles.getByText('改动文件 · 2',{exact:true}).click();
+    assert.equal(await turnFiles.locator('.changed-files-group').count(),2);
+    await turnFiles.getByRole('button',{name:'preview.ts',exact:true}).click();
+    const preview=page.locator('#workbench .snapshot-code');
+    await preview.waitFor({timeout:8000});
+    assert.equal(await preview.innerText(),'export const preview = true;');
   }finally{await browser.close()}
 });
 
@@ -213,6 +447,7 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     await split.getByRole('button',{name:'发送',exact:true}).click();
     await split.getByText('Codex partial reply').waitFor();
     await codexTab.locator('.switcher-dot[data-status=waiting]').waitFor();
+    await split.getByRole('status').filter({hasText:/等待审批.*最后同步/}).waitFor();
     await split.getByRole('radio',{name:'允许一次'}).check();
     assert.equal(await page.locator('#pending-questions').getByText('Approve Codex step?').count(),0);
     assert(await page.locator('#workspace-switcher').isHidden());
@@ -242,7 +477,7 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     await split.getByText('Antigravity partial reply').waitFor();
     assert.equal(await agent.getAttribute('data-locked'),'true');
     assert(await agent.isDisabled());
-    await split.getByRole('button',{name:'停止',exact:true}).waitFor();
+    await split.getByRole('button',{name:'停止当前任务',exact:true}).waitFor();
     await field.fill('Split follow-up '+ 'x'.repeat(220));
     assert(await split.getByRole('button',{name:'排队发送',exact:true}).isEnabled());
     await Promise.all([page.waitForResponse(response=>response.url().endsWith('/antigravity/submit')&&response.request().postDataJSON().queue===true),field.press('Enter')]);
@@ -259,7 +494,10 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     const agySession=page.locator('.history-row').getByRole('button',{name:/Draft preserved.*Antigravity/});
     await agyTab.locator('.switcher-dot[data-status=done]').waitFor();
     await field.fill('Fail this turn');
-    await split.getByRole('button',{name:'发送',exact:true}).click();
+    await Promise.all([
+      page.waitForResponse(response=>response.url().endsWith('/antigravity/submit')&&response.request().postDataJSON()?.prompt==='Fail this turn'),
+      split.getByRole('button',{name:'发送',exact:true}).click()
+    ]);
     await agyTab.locator('.switcher-dot[data-status=running]').waitFor();
     extraStatus='error';
     await agyTab.locator('.switcher-dot[data-status=failed]').waitFor();
@@ -268,7 +506,7 @@ test('tablet opens independent Codex and Antigravity sessions in parallel',async
     await field.fill('Stop this turn');
     await split.getByRole('button',{name:'发送',exact:true}).click();
     await agyTab.locator('.switcher-dot[data-status=running]').waitFor();
-    await split.getByRole('button',{name:'停止',exact:true}).click();
+    await split.getByRole('button',{name:'停止当前任务',exact:true}).click();
     await agyTab.locator('.switcher-dot[data-status=stopped]').waitFor();
     await agySession.locator('.sidebar-session-dot[data-status=stopped]').waitFor();
     assert.match(await agyTab.getAttribute('aria-label')||'',/已停止$/);
@@ -295,6 +533,7 @@ test('mobile Antigravity composer queues, edits, removes and sends follow-ups',a
     const jobs=new Map<string,{status:string;text:string}>([[first,{status:'running',text:'First turn running'}]]);
     const submissions:{id:string;afterJobId?:string;queue?:boolean;prompt:string}[]=[];
     const cancelled:string[]=[],interrupts:{id:string;nextId:string}[]=[];
+    let lostReceiptId:string|undefined,reconnect=false;
     await page.addInitScript(({scope,first,session})=>{
       const chat={id:'main',harness:'antigravity',agySession:session,title:'Queue test',cwd:'/project',pending:first,
         draft:'',files:[],messages:[{role:'user',text:'First question',submissionId:first}]};
@@ -307,10 +546,18 @@ test('mobile Antigravity composer queues, edits, removes and sends follow-ups',a
       if(path.endsWith('/antigravity/submit')){
         const body=route.request().postDataJSON();submissions.push(body);
         assert.equal(body.session,session);
+        if(body.prompt==='Reject this')return route.fulfill({status:400,json:{error:'主机拒绝测试消息'}});
         if(!jobs.has(body.id))jobs.set(body.id,{status:body.queue?'queued':'running',text:''});
+        if(!body.queue&&body.prompt.startsWith('Second question')&&!lostReceiptId){
+          lostReceiptId=body.id;return route.abort()
+        }
         return route.fulfill({json:{id:body.id}})
       }
-      if(path.endsWith('/antigravity/status'))return route.fulfill({json:{session,...jobs.get(route.request().postDataJSON().id)}});
+      if(path.endsWith('/antigravity/status')){
+        const {id}=route.request().postDataJSON();
+        if(id===lostReceiptId&&!reconnect)return route.abort();
+        return route.fulfill({json:{session,...jobs.get(id)}})
+      }
       if(path.endsWith('/antigravity/cancel-queued')){
         const {id}=route.request().postDataJSON();cancelled.push(id);jobs.set(id,{status:'cancelled',text:''});
         return route.fulfill({json:{ok:true}})
@@ -356,13 +603,107 @@ test('mobile Antigravity composer queues, edits, removes and sends follow-ups',a
     assert.equal(await messages.getByText(followUp).count(),0);
     jobs.set(first,{status:'done',text:'First turn reply'});
     jobs.set(second,{status:'running',text:'Second turn reply'});
+    await messages.getByRole('status').filter({hasText:/离线待恢复.*最后同步/}).waitFor();
+    reconnect=true;
     await messages.getByText('Second turn reply').waitFor();
-    assert(submissions.some(body=>body.id===second&&!body.queue));
+    await messages.getByRole('status').filter({hasText:/主机运行中.*最后同步/}).waitFor();
+    assert.equal(submissions.filter(body=>body.id===second&&!body.queue).length,1);
     const promoted=await enqueue('Send now',second);
     await queue.getByRole('button',{name:'立即发送'}).tap();
     await messages.getByText('Promoted follow-up reply').waitFor();
     assert.deepEqual(interrupts,[{id:second,nextId:promoted}]);
     await queue.waitFor({state:'hidden'});
+    await prompt.fill('Reject this');await send.tap();
+    await messages.getByText('主机拒绝测试消息',{exact:true}).waitFor();
+    assert.equal(await prompt.inputValue(),'Reject this');
+  }finally{await browser.close()}
+});
+
+test('Antigravity fits pasted and oversized images silently and preserves an original screenshot',async()=>{
+  const browser=await chromium.launch(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'});
+  try{
+    const page=await browser.newPage({viewport:{width:820,height:980},hasTouch:true,serviceWorkers:'block'});
+    page.setDefaultTimeout(8000);
+    const assets=fileURLToPath(new URL('../web/',import.meta.url));
+    const origin='http://localhost:49028',scope='e'.repeat(64),base='/devices/'+scope;
+    const key='receiver:'+scope+':tim-ser-chats-v2',record='receiver:'+scope+':tim-ser-chat-record:main';
+    const chat={id:'main',harness:'antigravity',agySession:'image-chat',title:'图片',cwd:'/project',draft:'',files:[],messages:[]};
+    await page.addInitScript(({key,chat})=>{
+      if(!localStorage.getItem(key))localStorage.setItem(key,JSON.stringify({active:chat.id,chats:[chat]}));
+    },{key,chat});
+    let retry=true,accepted=false;
+    await page.route(origin+'/**',async route=>{
+      const path=new URL(route.request().url()).pathname;
+      if(path===base+'/')return route.fulfill({contentType:'text/html',body:renderWorkbenchPage(await readFile(join(assets,'index.html'),'utf8'),
+        {deviceName:'主机',scope,version:'0123456789abcdef',dictationEngine:'browser'})});
+      if(path.endsWith('/antigravity/availability'))return route.fulfill({json:{available:true}});
+      if(path.endsWith('/antigravity/submit')){
+        accepted=!retry;return route.fulfill({status:retry?503:200,json:{id:route.request().postDataJSON().id}})
+      }
+      if(path.endsWith('/antigravity/status'))return accepted?route.fulfill({json:{session:chat.agySession,status:'done',text:'图片已收到'}}):
+        route.fulfill({status:404,json:{error:'找不到任务'}});
+      if(path.endsWith('/antigravity/history'))return route.fulfill({json:{messages:[],running:false}});
+      if(path.includes('/api/'))return route.fulfill({json:{items:[],projects:[],models:[]}});
+      return route.fulfill({path:join(assets,path)});
+    });
+    await page.goto(origin+base+'/');
+    const [original,oversized]=await page.evaluate(()=>[512,1024].map(size=>{
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=size;
+      const ctx=canvas.getContext('2d')!,pixels=ctx.createImageData(size,size);
+      let seed=1;
+      for(let i=0;i<pixels.data.length;i++){
+        seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+        pixels.data[i]=i%4===3?255:seed>>>24;
+      }
+      ctx.putImageData(pixels,0,0);return canvas.toDataURL('image/png');
+    }));
+    const bytes=(url:string)=>Buffer.from(url.split(',')[1],'base64').length;
+    const budget=2*1024*1024;
+    assert(bytes(original)>256*1024&&bytes(original)<budget);
+    assert(bytes(oversized)>budget);
+    await page.locator('#file').setInputFiles({name:'screen.png',mimeType:'image/png',buffer:Buffer.from(original.split(',')[1],'base64')});
+    const composer=page.locator('#composer');
+    await composer.getByRole('button',{name:'查看screen.png'}).waitFor();
+    await page.locator('#prompt').evaluate(field=>{
+      const clipboardData=new DataTransfer();
+      clipboardData.items.add(new File(['<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>'],
+        'drawing.svg',{type:'image/svg+xml'}));
+      field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    });
+    await composer.getByRole('button',{name:'查看drawing.webp'}).waitFor();
+    await composer.evaluate(async(form,url)=>{
+      const image=await (await fetch(url)).blob(),dataTransfer=new DataTransfer();
+      dataTransfer.items.add(new File([image],'large.png',{type:image.type}));
+      dataTransfer.items.add(new File([image],'other.png',{type:image.type}));
+      form.dispatchEvent(new DragEvent('drop',{dataTransfer,bubbles:true,cancelable:true}));
+    },oversized);
+    await composer.getByRole('button',{name:'查看large.webp'}).waitFor();
+    await composer.getByRole('button',{name:'查看other.webp'}).waitFor();
+    assert.equal(await page.locator('#dialog[open]').count(),0);
+    const submit=()=>page.waitForRequest(request=>request.url().endsWith('/antigravity/submit'));
+    const send=page.locator('#send');
+    const [first]=await Promise.all([submit(),send.click()]);
+    const firstBody=first.postDataJSON();
+    assert.equal(firstBody.images.length,4);
+    assert.equal(firstBody.images[0],original);
+    assert(firstBody.images.slice(1).every((url:string)=>url.startsWith('data:image/webp;base64,')));
+    assert(firstBody.images.reduce((total:number,url:string)=>total+bytes(url),0)<=budget);
+    assert.equal((await storedSession(page,scope,'main'))?.local?.agyOutbox?.images.length,4);
+    retry=false;
+    const [resent]=await Promise.all([submit(),page.reload()]);
+    assert.deepEqual(resent.postDataJSON(),firstBody);
+    await page.locator('#messages').getByText('图片已收到').waitFor();
+    await page.evaluate(async ({scope,chat,oversized})=>{
+      const components=(window as any).WorkbenchComponents;
+      await components.openChatStore().write(scope,chat.id,components.splitChat({...chat,files:[{name:'old.png',url:oversized}]}),0,false);
+    },{scope,chat,oversized});
+    await page.reload();
+    await composer.getByRole('button',{name:'查看old.png'}).waitFor();
+    const [adapted]=await Promise.all([submit(),send.click()]);
+    const [image]=adapted.postDataJSON().images;
+    assert(image.startsWith('data:image/webp;base64,'));
+    assert(bytes(image)<=budget);
+    assert.equal(await page.locator('#dialog[open]').count(),0);
   }finally{await browser.close()}
 });
 
@@ -549,10 +890,11 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
     const codexChat=project.getByRole('button',{name:/^Codex task，Codex(?:，|$)/});
     const brand=page.locator('#device-switch'),filter=page.locator('#sidebar-agent-filter');
     const picker=page.locator('#agent-picker'),dialog=page.locator('#dialog'),prompt=page.locator('#prompt');
-    const activeChat=()=>page.evaluate(scope=>{
+    const activeChat=()=>page.evaluate(async scope=>{
       const prefix='receiver:'+scope+':';
       const {active}=JSON.parse(localStorage.getItem(prefix+'tim-ser-chats-v2')!);
-      return JSON.parse(localStorage.getItem(prefix+'tim-ser-chat-record:'+active)!)
+      const components=(window as any).WorkbenchComponents,parts=await components.openChatStore().read(scope,active);
+      return parts&&components.joinChat(parts.index.value,parts.body,parts.local)
     },scope);
     async function checkComposerRow(){
       assert(await page.locator('.compose-row').evaluate(row=>{
@@ -646,7 +988,7 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
     await page.locator('#history-load').getByRole('button',{name:'重试'}).click();
     await page.locator('#messages').getByText('Reply from host',{exact:true}).waitFor();
     assert.equal(await page.locator('#layout.empty').count(),0);
-    assert.match(await page.locator('#notice').innerText(),/Antigravity 正在主机上处理/);
+    assert.match(await page.locator('#notice').innerText(),/主机运行中.*最后同步/);
     assert.equal(await page.locator('#history-load').isVisible(),false);
     await page.locator('#header-options').click();
     assert.equal(await dialog.getByRole('button',{name:/计划模式|目标/}).count(),0);
@@ -673,10 +1015,8 @@ for(const android of [false,true])test('mobile workspace mixes host and migrated
     await page.locator('#messages').getByText('Codex reply',{exact:true}).waitFor();
     await page.locator('#prompt').fill('Codex draft');
     finish=true;
-    await page.waitForFunction(scope=>{
-      const chat=JSON.parse(localStorage.getItem('receiver:'+scope+':tim-ser-chat-record:local')!);
-      return chat.messages.some((m:{text:string})=>m.text==='Unified reply')
-    },scope);
+    await waitForStored(()=>storedSession(page,scope,'local'),parts=>
+      !!parts?.body?.messages.some((m:{text:string})=>m.text==='Unified reply'));
     assert.equal(await page.locator('#messages').getByText('Unified reply').count(),0);
     await drawer.click();
     await codexChat.locator('.sidebar-session-dot[data-status=done]').waitFor();
@@ -1801,6 +2141,7 @@ test('browse the selected host project and read nested working files on a tablet
     assert.equal((await downloaded).suggestedFilename(),'report.pdf');
     await page.getByRole('button',{name:'返回文件列表',exact:true}).tap();
     await page.getByRole('button',{name:'README.MD',exact:true}).tap();
+    const reader=page.getByRole('dialog',{name:'README.MD'});
     const preview=page.locator('.project-markdown');
     await preview.getByRole('heading',{name:'说明'}).waitFor();
     assert(await preview.getByRole('checkbox').isChecked());
@@ -1811,6 +2152,7 @@ test('browse the selected host project and read nested working files on a tablet
     await page.getByRole('button',{name:'查看 Markdown 源码'}).tap();
     assert.equal(await page.locator('pre.snapshot-code:visible').innerText(),markdown);
     await page.getByRole('button',{name:'查看 Markdown 预览'}).tap();
+    assert((await reader.boundingBox())!.width>=820);
     await preview.getByText('查看正文').tap();
     await page.locator('.snapshot-code mark').waitFor();
     await page.locator('#work-hide').tap();
@@ -2041,10 +2383,8 @@ test('fixed tabs open project files and side chat, with search available from th
     await page.locator('#work-hide').tap();
     await page.reload();
     sideComplete=true;
-    await page.waitForFunction(key=>{
-      const owner=JSON.parse(localStorage.getItem(key)||'{}');
-      return owner.sideChats?.some((chat:{messages:{text:string}[]})=>chat.messages.some(m=>m.text?.startsWith('侧边回复')));
-    },'receiver:'+scope+':tim-ser-chat-record:'+thread,{timeout:5000});
+    await waitForStored(()=>storedSession(page,scope,thread),parts=>
+      !!parts?.body?.sideChats?.some((chat:{messages:{text:string}[]})=>chat.messages.some(m=>m.text?.startsWith('侧边回复'))),5000);
     await page.locator('#header-summary').tap();
     const unreadTab=page.getByRole('button',{name:'侧边草稿，未读回复',exact:true});
     await unreadTab.tap();
@@ -2108,7 +2448,7 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
     page.setDefaultTimeout(12000);
     await page.addInitScript(scope=>{
       const chat={id:'origin',thread:'10000000-0000-4000-8000-000000000001',cwd:'/project',title:'构建',
-        draft:'',files:[],messages:[{role:'assistant',text:'检查构建结果'}]};
+        draft:'',files:[],messages:[{role:'assistant',text:'检查构建结果\n\n'+('历史消息。\n\n'.repeat(65))}]};
       localStorage.setItem('receiver:'+scope+':tim-ser-chats-v2',JSON.stringify({active:chat.id,chats:[chat]}))
     },scope);
     const base=origin+'/devices/'+scope;
@@ -2118,8 +2458,13 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
     const card=page.locator('#dispatch-cards .dispatch-card');
     await card.getByText('待确认',{exact:true}).waitFor();
     const workersBar=page.locator('#background-workers-bar');
-    await workersBar.getByText('后台子 Worker · 1',{exact:true}).waitFor();
+    await card.scrollIntoViewIfNeeded();
+    await workersBar.waitFor({state:'hidden'});
+    await page.locator('#scroller').evaluate(el=>{el.scrollTop=0});
+    await workersBar.getByText('后台子 Agent · 1',{exact:true}).waitFor();
     assert.equal(await workersBar.locator('.worker-strip-item').count(),1);
+    await card.scrollIntoViewIfNeeded();
+    await workersBar.waitFor({state:'hidden'});
     const bar=page.locator('#workspace-switcher');
     assert(await bar.getByRole('button',{name:/待确认/}).isVisible());
     if(narrow){
@@ -2130,7 +2475,7 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
     await card.getByRole('button',{name:'批准执行'}).click();
     await card.getByText('等待审批',{exact:true}).waitFor();
     assert(await bar.getByRole('button',{name:/等待审批/}).isVisible());
-    await workersBar.getByRole('button',{name:'在右侧查看'}).click();
+    await card.getByRole('button',{name:'在右侧查看'}).click();
     const split=page.locator('#workbench .split-session');
     await split.getByText('正在检查构建',{exact:true}).waitFor();
     const sideScroll=await split.locator('.side-chat-history').evaluate(el=>({
@@ -2188,4 +2533,212 @@ for(const narrow of [false,true])test('receiver dispatch card and approvals on '
       assert(status.to.sessionId);assert.notEqual(status.to.sessionId,list.records[0].from.sessionId)
     }
   }finally{await browser.close();proc.kill();await closed}
+});
+
+test('receiver reconciles an active thread after host reconnect and pushes completion on the directory stream',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'session-status-receiver-'));
+  const assets=fileURLToPath(new URL('../web/',import.meta.url));
+  const thread='00000000-0000-4000-8000-0000000000a2';
+  let proc:ReturnType<typeof spawn>|undefined,closed:Promise<unknown>|undefined;
+  const stop=new AbortController();
+  try{
+    for(const entry of await readdir(assets,{withFileTypes:true})){
+      if(entry.isFile())await copyFile(join(assets,entry.name),join(root,entry.name))
+    }
+    await writeFile(join(root,'transport.mjs'),`
+      let opens=0;
+      export function bindReceiverDevice(){}
+      export function listReceiverDevices(){return []}
+      export function requireReceiverIdentity(){}
+      export function getLastDisconnect(){return null}
+      export function recoverRemote(){}
+      export async function* remoteLines(){throw Error('Unexpected terminal command')}
+      export async function openRemote(){
+        const connectionId=++opens;
+        return {
+          connectionId,
+          followAttention(listener){
+            if(connectionId===1)listener({agent:'codex',sessionId:${JSON.stringify(thread)},status:'running'});
+            return ()=>{}
+          },
+          nativeCall(method,params){
+            if(method!=='thread/read'||params.includeTurns!==false)throw Error('Unexpected history request');
+            if(connectionId===1)throw Error('Host connection closed');
+            return {thread:{id:params.threadId,status:{type:'idle'}}}
+          }
+        }
+      }
+    `);
+    const socket=createServer();socket.listen(0,'127.0.0.1');await once(socket,'listening');
+    const address=socket.address();assert(address&&typeof address==='object');
+    const port=address.port;await new Promise<void>(resolve=>socket.close(()=>resolve()));
+    const boot=`
+      import {createServer} from 'node:http';
+      const {handleRequest}=await import('./server.mjs?device=status-fixture');
+      createServer((req,res)=>handleRequest(req,res)).listen(${port},'127.0.0.1',()=>console.log('ready'));
+    `;
+    proc=spawn(process.execPath,['--input-type=module','-e',boot],{
+      cwd:root,env:{...process.env,CODEX_WEB_PORT:String(port)}
+    });
+    closed=once(proc,'close');
+    await once(proc.stdout!,'data',{signal:AbortSignal.timeout(10000)});
+    const response=await fetch('http://127.0.0.1:'+port+'/api/directory-events',{
+      headers:{'sec-fetch-site':'same-origin'},signal:AbortSignal.any([stop.signal,AbortSignal.timeout(12000)])
+    });
+    assert.equal(response.status,200);
+    const statuses=[];
+    let buffer='';
+    for await(const chunk of response.body!.pipeThrough(new TextDecoderStream())){
+      buffer+=chunk;
+      const frames=buffer.split('\n\n');buffer=frames.pop()!;
+      for(const frame of frames){
+        if(!frame.startsWith('event: session-status\ndata: '))continue;
+        const status=JSON.parse(frame.split('\ndata: ')[1]);
+        assert.equal(status.sessionId,thread);
+        statuses.push(status.status)
+      }
+      if(statuses.includes('completed'))break
+    }
+    assert.deepEqual(statuses,['running','completed'])
+  }finally{
+    stop.abort();
+    proc?.kill();await closed;
+    await rm(root,{recursive:true,force:true})
+  }
+});
+
+test('server-push session-status clears background running sessions without fetching transcripts until opened',async()=>{
+  const http=await import('node:http');
+  const assets=fileURLToPath(new URL('../web/',import.meta.url));
+  const scope='e'.repeat(64),base='/devices/'+scope;
+  const mainThread='00000000-0000-4000-8000-0000000000a1';
+  const bgCodexThread='00000000-0000-4000-8000-0000000000a2';
+  const bgAgySession='bg-agy-session';
+  const sse:{res:import('node:http').ServerResponse|null}={res:null};
+  let sseReadyResolve:(()=>void)|null=null;
+  const sseReady=new Promise<void>(resolve=>{sseReadyResolve=resolve});
+  let bgCodexHistoryFetches=0,bgAgyHistoryFetches=0;
+  let bgCodexActive=true,bgAgyActive=true;
+  let holdActivity=false;
+  let activityHeld=()=>{},releaseActivity=()=>{};
+  const activityStarted=new Promise<void>(resolve=>{activityHeld=resolve});
+  const activityReleased=new Promise<void>(resolve=>{releaseActivity=resolve});
+  const mimeTypes:Record<string,string>={'.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml','.png':'image/png','.webmanifest':'application/manifest+json'};
+  const server=http.createServer(async(req,res)=>{
+    const url=new URL(req.url||'/','http://127.0.0.1');
+    const path=url.pathname;
+    if(path===base+'/'){
+      res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});
+      res.end(renderWorkbenchPage(await readFile(join(assets,'index.html'),'utf8'),
+        {deviceName:'主机',scope,version:'0123456789abcdef',dictationEngine:'browser'}));
+      return
+    }
+    if(path===base+'/api/directory-events'){
+      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
+      res.write('retry: 3000\nid: rev-1\ndata: ready\n\n');
+      sse.res=res;
+      sseReadyResolve?.();
+      req.once('close',()=>{if(sse.res===res)sse.res=null});
+      return
+    }
+    const chunks:Buffer[]=[];
+    for await(const chunk of req)chunks.push(Buffer.from(chunk));
+    const bodyText=Buffer.concat(chunks).toString('utf8');
+    const body=bodyText?JSON.parse(bodyText):{};
+    const sendJson=(data:unknown)=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(data))};
+    if(path===base+'/api/active-threads'){
+      const items=bgCodexActive?[{thread:bgCodexThread,title:'后台 Codex 任务',cwd:'/project',running:true,active:true,activeFlags:[]}]:[];
+      if(holdActivity){activityHeld();await activityReleased}
+      return sendJson({items})
+    }
+    if(path===base+'/api/antigravity/availability')return sendJson({available:true});
+    if(path===base+'/api/antigravity/workspaces')return sendJson([{path:'/project'}]);
+    if(path===base+'/api/antigravity/active'){
+      return sendJson({items:bgAgyActive?[{session:bgAgySession,title:'后台 AGY 任务',cwd:'/project',running:true,waitingOnApproval:false}]:[]})
+    }
+    if(path===base+'/api/antigravity/history'){
+      if(body.session===bgAgySession){
+        bgAgyHistoryFetches++;
+        return sendJson({running:false,messages:[{role:'user',text:'跑任务'},{role:'assistant',text:'Background AGY finished'}]})
+      }
+      return sendJson({running:false,messages:[]})
+    }
+    if(path===base+'/api/threads'){
+      if(body.thread===mainThread)return sendJson({thread:mainThread,cwd:'/project',name:'主会话',messages:[{role:'assistant',text:'主会话内容'}]});
+      if(body.thread===bgCodexThread){
+        bgCodexHistoryFetches++;
+        return sendJson({thread:bgCodexThread,cwd:'/project',name:'后台 Codex 任务',messages:[{role:'user',text:'构建'},{role:'assistant',text:'Background Codex finished'}]});
+      }
+      return sendJson({items:[],projects:[{id:'p1',name:'project',roots:['/project']}],pinned:[]})
+    }
+    if(path.includes('/api/'))return sendJson({items:[],projects:[],models:[],records:[]});
+    const rel=path.startsWith('/')?path.slice(1):path;
+    const ext=rel.slice(rel.lastIndexOf('.'));
+    res.writeHead(200,{'Content-Type':mimeTypes[ext]||'application/octet-stream'});
+    res.end(await readFile(join(assets,rel)))
+  });
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const address=server.address() as {port:number};
+  const origin='http://127.0.0.1:'+address.port;
+  const browser=await chromium.launch(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:'msedge'});
+  try{
+    const page=await browser.newPage({viewport:{width:1280,height:800},serviceWorkers:'block'});
+    page.setDefaultTimeout(8000);
+    await page.addInitScript(({scope,mainThread,bgCodexThread,bgAgySession})=>{
+      const chats=[
+        {id:'main',thread:mainThread,cwd:'/project',title:'主会话',draft:'',files:[],messages:[{role:'assistant',text:'主会话内容'}]},
+        {id:'bg-codex',thread:bgCodexThread,activeTurn:'turn-bg-1',cwd:'/project',title:'后台 Codex 任务',draft:'',files:[],messages:[{role:'user',text:'构建'}]},
+        {id:'bg-agy',harness:'antigravity',agySession:bgAgySession,cwd:'/project',title:'后台 AGY 任务',draft:'',files:[],messages:[{role:'user',text:'跑任务'}]}
+      ];
+      localStorage.setItem('receiver:'+scope+':tim-ser-chats-v2',JSON.stringify({active:'main',chats}))
+    },{scope,mainThread,bgCodexThread,bgAgySession});
+    await page.goto(origin+base+'/');
+    await sseReady;
+    const switcher=page.locator('#workspace-switcher');
+    await switcher.getByRole('button',{name:/后台 Codex 任务/}).waitFor();
+    await switcher.getByRole('button',{name:/后台 AGY 任务/}).waitFor();
+    const codexRow=page.locator('.history-row').filter({hasText:'后台 Codex 任务'});
+    const agyRow=page.locator('.history-row').filter({hasText:'后台 AGY 任务'});
+    assert.equal(await codexRow.locator('.sidebar-session-dot').getAttribute('data-status'),'running');
+    assert.equal(await agyRow.locator('.sidebar-session-dot').getAttribute('data-status'),'running');
+    assert.equal(bgCodexHistoryFetches,0);
+    assert.equal(bgAgyHistoryFetches,0);
+
+    holdActivity=true;
+    await page.getByRole('button',{name:'活动视图',exact:true}).click();
+    await activityStarted;
+    // Completion must win over an activity response captured before the push.
+    bgCodexActive=false;bgAgyActive=false;
+    sse.res!.write('event: session-status\ndata: '+JSON.stringify({agent:'codex',sessionId:bgCodexThread,status:'completed',title:'后台 Codex 任务',cwd:'/project',updatedAt:Date.now()})+'\n\n');
+    sse.res!.write('event: session-status\ndata: '+JSON.stringify({agent:'antigravity',sessionId:bgAgySession,status:'completed',title:'后台 AGY 任务',cwd:'/project',updatedAt:Date.now()})+'\n\n');
+
+    await page.waitForFunction(()=>document.getElementById('workspace-switcher')?.hidden===true);
+    holdActivity=false;
+    const staleResponse=page.waitForResponse(response=>response.url().endsWith('/api/active-threads'));
+    releaseActivity();
+    await (await staleResponse).finished();
+    await page.getByRole('button',{name:'活动视图',exact:true}).click();
+    assert.equal(await switcher.isHidden(),true);
+    assert.equal(await codexRow.locator('.sidebar-session-dot').getAttribute('data-status'),'unread');
+    assert.equal(await agyRow.locator('.sidebar-session-dot').getAttribute('data-status'),'unread');
+    // Transcripts must NOT have been fetched while staying on Session A.
+    assert.equal(bgCodexHistoryFetches,0);
+    assert.equal(bgAgyHistoryFetches,0);
+
+    // Lazily fetch transcripts only when user opens each session.
+    await codexRow.click();
+    await page.locator('#messages').getByText('Background Codex finished',{exact:true}).waitFor();
+    assert.equal(bgCodexHistoryFetches,1);
+    assert.equal(bgAgyHistoryFetches,0);
+
+    await agyRow.click();
+    await page.locator('#messages').getByText('Background AGY finished',{exact:true}).waitFor();
+    assert.equal(bgAgyHistoryFetches,1);
+  }finally{
+    releaseActivity();
+    sse.res?.end();
+    await browser.close();
+    server.close();
+    server.closeAllConnections()
+  }
 });

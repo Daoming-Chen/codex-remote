@@ -27,7 +27,10 @@ import {
 import { ClaudeAcpClient } from './adapters/claude-process.js'
 import { HermesAcpClient } from './adapters/hermes-process.js'
 import { PiAcpClient } from './adapters/pi-process.js'
-import { AntigravityAcpClient } from './adapters/antigravity-process.js'
+import { AntigravityAcpClient, resolveAntigravityBinary } from './adapters/antigravity-process.js'
+// [codex-remote-hook] Antigravity structured quota reader
+import { execFileCommand } from './windows-spawn.js'
+import { readAntigravityUsage } from './antigravity-usage.js'
 import {
   AntigravityNativeAcpClient,
   isLegacyAntigravityStreamJsonArgs,
@@ -527,6 +530,18 @@ export class AcpRemoteGateway {
 
     if (call.method === 'dsh/directoryList') {
       return this.listDirectory(String(call.params.path))
+    }
+    // [codex-remote-hook] Read Antigravity CLI structured quota
+    if (call.method === 'dsh/antigravityUsage') {
+      this.requireAcp('antigravity')
+      const backend = this.config.backends.find(item => item.id === 'antigravity')
+      try {
+        const groups = await readAntigravityUsage(execFileCommand, resolveAntigravityBinary(backend?.command), backend?.cwd)
+        assertCurrent()
+        return { groups }
+      } catch {
+        throw new RpcError('ANTIGRAVITY_USAGE_UNAVAILABLE', 'The Host Antigravity CLI did not return quota.')
+      }
     }
 
     if (call.method === 'dsh/workspaceList') {
@@ -2132,13 +2147,15 @@ export class AcpRemoteGateway {
 
   private async listCatalogSessions(backend: string, cwd?: string): Promise<Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }>> {
     const { client, assertCurrent } = this.captureCatalogClient(backend)
+    // [codex-remote-hook] Antigravity on Windows returns URI-style drive paths such as /C:/work
+    const windowsAntigravity = backend === 'antigravity' && process.platform === 'win32'
     const items: Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }> = []
     let cursor: string | undefined
     const seen = new Set<string>()
     for (let page = 0; page < 100; page++) {
       let result: unknown
       try {
-        result = await client.call('session/list', { ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) })
+        result = await client.call('session/list', { ...(cwd && !windowsAntigravity ? { cwd } : {}), ...(cursor ? { cursor } : {}) })
       } catch (error) {
         // Older Cursor CLI releases or minimal mock adapters may not implement session/list.
         if (backend === 'cursor' && !(error instanceof CursorAcpError && (error.code === 'ACP_AUTH_REQUIRED' || error.authDiagnostic?.authStatus === 'auth_required'))) {
@@ -2158,7 +2175,8 @@ export class AcpRemoteGateway {
         if (!isRecord(item) || typeof item.sessionId !== 'string' || typeof item.cwd !== 'string') continue
         // Directory I/O can outlive a backend restart/reconfiguration. Only the
         // directory failure is skippable; a stale generation must reject the RPC.
-        const canonical = await this.requireExistingDirectory(item.cwd).catch(() => undefined)
+        const itemPath = windowsAntigravity ? item.cwd.replace(/^\/(?=[a-z]:\/)/i, '') : item.cwd
+        const canonical = await this.requireExistingDirectory(itemPath).catch(() => undefined)
         assertCurrent()
         if (!canonical || (cwd && canonical !== cwd)) continue
         if (this.sessionBackends.has(item.sessionId) && this.sessionBackends.get(item.sessionId) !== backend) continue

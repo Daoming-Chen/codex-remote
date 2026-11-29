@@ -488,7 +488,7 @@ for(const [side,stop] of [[false,false],[true,false],[true,true]])test('cold reo
       const primary=page.locator('#send'),field=page.locator('#prompt');
       assert.equal(await primary.getAttribute('aria-label'),'停止当前任务');
       await field.fill('补充当前任务');
-      assert.equal(await primary.getAttribute('aria-label'),'发送消息');
+      assert.equal(await primary.getAttribute('aria-label'),'插话');
       await page.route(origin+base+'/api/steer/'+job,route=>{
         const payload=route.request().postDataJSON();
         assert.equal(payload.turn,'original-turn');
@@ -502,7 +502,7 @@ for(const [side,stop] of [[false,false],[true,false],[true,true]])test('cold reo
     holdUpdates=true;
     await page.reload({waitUntil:'domcontentloaded'});
     await messages.getByText('已收到的第二段',{exact:true}).waitFor({timeout:4000});
-    if(stop)await page.locator('.side-chat').getByRole('button',{name:'停止',exact:true}).click();
+    if(stop)await page.locator('.side-chat').getByRole('button',{name:'停止当前任务',exact:true}).click();
     else{resumed=true;releaseUpdates()}
     await messages.getByText('已收到的第二段。',{exact:true}).waitFor();
     assert.equal(await messages.getByText('已收到的第一段',{exact:true}).count(),1);
@@ -529,8 +529,8 @@ for(const [side,stop] of [[false,false],[true,false],[true,true]])test('cold reo
       const beforeFinal={parentReads,branchReads};
       const panel=page.locator('.side-chat'),field=panel.locator('textarea');
       await field.fill('侧聊补充');
-      const supplement=panel.getByRole('button',{name:'发送',exact:true});
-      assert.equal(await panel.getByRole('button',{name:'停止',exact:true}).count(),0);
+      const supplement=panel.getByRole('button',{name:'插话',exact:true});
+      assert.equal(await panel.getByRole('button',{name:'停止当前任务',exact:true}).count(),0);
       await supplement.click();
       await page.getByText('主机暂时未确认',{exact:true}).waitFor();
       assert.equal(await field.inputValue(),'侧聊补充');
@@ -540,7 +540,7 @@ for(const [side,stop] of [[false,false],[true,false],[true,true]])test('cold reo
       assert.equal(await supplement.count(),1);
       await field.fill('');
       assert.equal(externalDone,false);
-      await panel.getByRole('button',{name:'停止',exact:true}).click();
+      await panel.getByRole('button',{name:'停止当前任务',exact:true}).click();
       assert.equal(await field.inputValue(),'');
       await messages.getByText('跨端最终回复',{exact:true}).waitFor();
       assert(branchReads>beforeFinal.branchReads);

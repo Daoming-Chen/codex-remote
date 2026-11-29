@@ -1,7 +1,8 @@
 import {randomUUID} from 'node:crypto';
-import {mkdir, readFile, rename, writeFile} from 'node:fs/promises';
+import {mkdir, readFile, rename, unlink, writeFile} from 'node:fs/promises';
 import {join, posix, win32} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
 import {isAgent, validPolicy, validSessionId} from '../../../packages/protocol/orchestration.ts';
 import type {AgentKind, AgentRuntimeAdapter, DispatchRecord, DispatchPolicy, DispatchRequest, RuntimeTurn, SessionRef} from '../../../packages/protocol/orchestration.ts';
 
@@ -15,6 +16,8 @@ interface State {policy: DispatchPolicy; bindings: Record<string,SessionRef>; re
 type Question = {question: string; commandReview?: object; fileReview?: object; options?: {label: string}[]};
 type CodexBridge = Omit<AgentRuntimeAdapter,'getTurnStatus'|'cancelTurn'> & {
   getTurnStatus(id: string): Promise<RuntimeTurn & {inputRequests?: Record<string, Question[]>}>;
+  getGoal?(session: string,seedTurn?: string | null): Promise<{status: unknown; outcome?: Pick<RuntimeTurn,'answer'|'progress'>; running?: boolean}>;
+  pauseGoal?(session: string): Promise<unknown>;
   cancelTurn(id: string): Promise<unknown>;
 };
 interface AcpItem {archived?: boolean; cwd?: string; path?: string; conversationId?: string; session?: string; title?: string}
@@ -35,6 +38,15 @@ function runtimeError(error: unknown) {
 }
 const terminal = new Set(['done','stopped','failed','rejected']);
 const stopped = new Set(['paused','stopped','interrupted','cancelled']);
+const goalTerminal = new Set(['complete','blocked','budget_limited','usage_limited','failed','cancelled']);
+function goalStatus(value: unknown): DispatchRecord['goalStatus'] {
+  if(value==='budgetLimited')return 'budget_limited';
+  if(value==='usageLimited')return 'usage_limited';
+  if(value==='canceled')return 'cancelled';
+  if(value==='active'||value==='paused'||(typeof value==='string'&&goalTerminal.has(value)))
+    return value as DispatchRecord['goalStatus'];
+  return null;
+}
 const defaults: DispatchPolicy = {mode:'confirm', maxHops:3,maxDepth:1,maxThreads:4,defaultUseGoal:true,defaultOnBusy:'interrupt', singleWriterLock:true, codexPermission:'danger-full-access'};
 function requireValue(ok: unknown, message: string, httpStatus=400): asserts ok {
   if (!ok) throw Object.assign(Error(message), {httpStatus});
@@ -69,7 +81,8 @@ function receipt(record: DispatchRecord,job: RuntimeTurn) {
   // Include whole JSON fields even when the host returns very large UTF-8 strings.
   let answer=String(job.answer??job.text??'').slice(-2800);
   for (;;) {
-    const result=JSON.stringify({dispatchId:record.id,objective:record.objective,status:'done',answer,tools});
+    const result=JSON.stringify({dispatchId:record.id,objective:record.objective,status:'done',
+      ...(record.goalStatus?{goalStatus:record.goalStatus}:{}),answer,tools});
     if (Buffer.byteLength(result)<=15000) return result;
     if (tools.length) tools.pop(); else answer=answer.slice(Math.ceil(answer.length/2));
   }
@@ -129,8 +142,16 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     const tmp=join(folder,randomUUID()+'.tmp');
     const next=JSON.stringify(state);
     try {
-      await writeFile(tmp,next,{mode:0o600});await rename(tmp,path);
+      await writeFile(tmp,next,{mode:0o600});
+      for(let retry=0;;retry++){
+        try{await rename(tmp,path);break}
+        catch(error){
+          if(process.platform!=='win32'||retry>=4||!['EPERM','EACCES','EBUSY'].includes(runtimeError(error).code??''))throw error;
+          await delay(10*2**retry)
+        }
+      }
     } catch(error) {
+      await unlink(tmp).catch(()=>{});
       const saved: State=JSON.parse(checkpoint);
       records.splice(0,records.length,...saved.records);state.policy=saved.policy;state.bindings=saved.bindings;
       throw Object.assign(Error('保存调度状态失败',{cause:error}),{code:'STATE_WRITE'});
@@ -141,7 +162,11 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
   }
   const records: RecordState[]=state.records;
   const find=(id: string)=>records.find(r=>r.id===id);
-  const bindingKey=(r: Target)=>r.agent+'|'+workspaceKey(r.cwd);
+  function bindingKey(r: RecordState){
+    if(r.to.agent!=='codex')return r.to.agent+'|'+workspaceKey(r.to.cwd);
+    const source=find(r.chainId)?.from??r.from;
+    return JSON.stringify([source.agent,source.sessionId,r.to.agent,workspaceKey(r.to.cwd)])
+  }
   async function update(r: RecordState,changes: Partial<RecordState>) {
     Object.assign(r,changes,{updatedAt:Date.now()});
     if(terminal.has(r.status))r.completedAt??=r.updatedAt;
@@ -201,10 +226,11 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
   async function reserve(r: RecordState) {
     if(!r.sourceJob)requireValue((await sessions(r.from)).some(s=>s.sessionId===r.from.sessionId),
       '发起会话已删除、归档或不属于此项目',409);
-    const available=await sessions(r.to),bound=state.bindings[bindingKey(r.to)];
+    const bound=state.bindings[bindingKey(r)];
+    const available=r.to.sessionId||bound||r.to.agent==='antigravity'?await sessions(r.to):[];
     const idle=available.filter(s=>!records.some(other=>other!==r&&!terminal.has(other.status)&&other.targetJobId&&other.to.agent===s.agent&&other.to.sessionId===s.sessionId));
     const selected=r.to.sessionId?available.find(s=>s.sessionId===r.to.sessionId):
-      idle.find(s=>s.sessionId===bound?.sessionId)??idle[0];
+      idle.find(s=>s.sessionId===bound?.sessionId)??(r.to.agent==='antigravity'?idle[0]:undefined);
     requireValue(!r.to.sessionId||selected,'目标会话已删除、归档或不属于此项目',409);
     if(selected)r.to={...r.to,...selected};
     await update(r,{targetJobId:randomUUID(),permission:state.policy.codexPermission});
@@ -218,8 +244,13 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     const target=returning?r.from:r.to,adapter=adapters[target.agent];
     const id=returning?r.returnJobId:r.targetJobId;
     requireValue(id,'缺少调度任务 ID');
-    const job=await status(adapter,id);
+    let job=await status(adapter,id);
+    const sessionId=job?.session||job?.thread||(!returning?r.to.sessionId:null);
+    const hasGoal=()=>!returning&&target.agent==='codex'&&r.useGoal&&r.goalAttempted&&!!r.goalStatus;
     if(r.cancelRequested) {
+      if(hasGoal()&&sessionId&&r.goalStatus==='active'&&codexBridge.pauseGoal){
+        await codexBridge.pauseGoal(sessionId);await update(r,{goalStatus:'paused'});
+      }
       if(!job || terminal.has(job.status)||stopped.has(job.status)||['error','disconnected'].includes(job.status))
         await update(r,{status:'stopped',approval:null});
       else if(!r.interruptSent){
@@ -238,25 +269,38 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
       } catch(error) {const e=runtimeError(error);if(e.code==='SESSION_BUSY')return;throw e}
       return;
     }
-    const sessionId=job.session||job.thread;
-    if(!returning && sessionId) {
-      const key=bindingKey(r.to);
-      if(r.to.sessionId!==sessionId || state.bindings[key]?.sessionId!==sessionId) {
-        r.to={...r.to,sessionId};state.bindings[key]={...r.to,sessionId};await update(r,{});
+    if(!returning && (job.session||job.thread) && sessionId) {
+      const key=bindingKey(r);
+      const bind=r.to.agent!=='codex'||!r.to.sessionId;
+      if(r.to.sessionId!==sessionId || bind&&state.bindings[key]?.sessionId!==sessionId) {
+        r.to={...r.to,sessionId};
+        if(bind)state.bindings[key]={...r.to,sessionId};
+        await update(r,{});
       }
     }
     if(!returning){
-      if(r.useGoal&&sessionId&&target.agent==='codex'&&!r.goalAttempted&&codexBridge.setGoal){
-        await update(r,{goalAttempted:true});
-        try{await codexBridge.setGoal(sessionId,r.objective,r.tokenBudget);await update(r,{goalStatus:'active'})}catch{/* Older hosts support plain turns only. */}
+      if(r.useGoal&&(job.session||job.thread)&&sessionId&&target.agent==='codex'&&!r.goalAttempted&&codexBridge.setGoal&&
+         !stopped.has(job.status)&&!['error','failed','disconnected'].includes(job.status)){
+        let activated=false;
+        try{await codexBridge.setGoal(sessionId,r.objective,r.tokenBudget);activated=true}catch(error){
+          const e=runtimeError(error);
+          if(/OFFLINE|DISCONNECT|TRANSPORT|TIMEOUT|RATE_LIMIT/i.test([e.code,e.message].join(' ')))throw e;
+        }
+        await update(r,{goalAttempted:true,goalStatus:activated?'active':null});
       }
+      const hostGoal=hasGoal()&&sessionId?await codexBridge.getGoal?.(sessionId,job.turn):null;
+      const nextGoal=goalStatus(hostGoal?.status)??r.goalStatus;
+      if(hostGoal?.outcome)job={...job,...hostGoal.outcome};
       const items=job.progress?.items??(job.rows??[]).flatMap(row=>row.items??[]);
       const last=items.at(-1);
-      const changedFiles=[...new Set([...(r.changedFiles??[]),...items.flatMap(i=>i.changes?.map(c=>c.path)??[])])];
+      const changedFiles=[...new Set([...(r.changedFiles??[]),...(job.changedFiles??[]),...items.flatMap(i=>i.changes?.map(c=>c.path)??[])])];
       const liveActivity=String(last?.title??last?.command??last?.type??'').split(/\r?\n/)[0].slice(0,240)||null;
-      const goalStatus=(job as RuntimeTurn & {goal?:{status:DispatchRecord['goalStatus']}}).goal?.status??r.goalStatus;
-      if(liveActivity!==r.liveActivity||JSON.stringify(changedFiles)!==JSON.stringify(r.changedFiles)||goalStatus!==r.goalStatus)
-        await update(r,{liveActivity,changedFiles,goalStatus});
+      if(liveActivity!==r.liveActivity||JSON.stringify(changedFiles)!==JSON.stringify(r.changedFiles)||nextGoal!==r.goalStatus)
+        await update(r,{liveActivity,changedFiles,goalStatus:nextGoal});
+      if(job.status==='done'&&hasGoal()&&(!goalTerminal.has(goalStatus(hostGoal?.status)??'')||hostGoal?.running)){
+        if(r.status!=='running'||r.approval)await update(r,{status:'running',approval:null});
+        return;
+      }
     }
     if(job.status==='done') {
       await intercept(returning?r.from:r.to,job,r);
@@ -320,7 +364,8 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     list:({cwd,id}: {cwd?: string;id?: string}={})=>{
       const key=cwd&&workspaceKey(cwd);
       return structuredClone({records:records.filter(r=>(!id||r.id===id)&&(!key||workspaceKey(r.from.cwd)===key)),
-        policy:state.policy,bindings:Object.values(state.bindings).filter(b=>!key||workspaceKey(b.cwd)===key)});
+        policy:state.policy,bindings:Object.entries(state.bindings).filter(([id,b])=>!id.startsWith('codex|')&&
+          (!key||workspaceKey(b.cwd)===key)).map(([,b])=>b)});
     },
     subscribe(listener:(record:DispatchRecord)=>void){listeners.add(listener);return ()=>{listeners.delete(listener)}},
     interrupt(id:string,options:{mode?:'interrupt'|'steer';redirectPrompt?:string;reason?:string}={}){return serialized(async()=>{

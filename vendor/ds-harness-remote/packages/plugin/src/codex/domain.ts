@@ -37,6 +37,8 @@ import { CodexPeerBridge, type PublishCodexFrame } from './peer-bridge.js'
 import { codexPermissionPresetFromResponse } from './permissions.js'
 import { CodexThreadLifecycle } from './thread-lifecycle.js'
 import { paginateCodexNativeHistory, projectCodexNativeHistory } from './virtual-harness.js'
+// [codex-remote-hook] Chunked attachment staging
+import { uploadAttachment, type AttachmentUploadArgs } from './attachment-upload.js'
 
 const APPROVAL_TTL_MS = 5 * 60_000
 const MAX_THREAD_META_ENTRIES = 256
@@ -363,6 +365,37 @@ export class CodexRemoteDomain {
     if (call.method === 'account/read') {
       return sanitizeAccount(await this.callUpstream(call.method, call.params))
     }
+    // [codex-remote-hook] Expose sanitized Codex account rate limits
+    if (call.method === 'account/rateLimits/read') {
+      const result = await this.callUpstream(call.method, call.params) as Record<string, unknown> | undefined
+      assertCurrent()
+      const windowOf = (value: unknown) => {
+        const v = isRecord(value) ? value : undefined
+        return typeof v?.usedPercent === 'number' && Number.isFinite(v.usedPercent)
+          ? {
+              usedPercent: v.usedPercent,
+              windowDurationMins: typeof v.windowDurationMins === 'number' && Number.isFinite(v.windowDurationMins) ? v.windowDurationMins : null,
+              resetsAt: typeof v.resetsAt === 'number' && Number.isFinite(v.resetsAt) ? v.resetsAt : null,
+            }
+          : null
+      }
+      const bucketOf = (value: unknown) => {
+        const v = isRecord(value) ? value : undefined
+        return v
+          ? {
+              limitName: typeof v.limitName === 'string' ? v.limitName.slice(0, 100) : null,
+              primary: windowOf(v.primary),
+              secondary: windowOf(v.secondary),
+            }
+          : null
+      }
+      const rawMap = isRecord(result?.rateLimitsByLimitId) ? result.rateLimitsByLimitId : {}
+      const buckets = Object.entries(rawMap).slice(0, 20)
+      return {
+        rateLimits: bucketOf(result?.rateLimits),
+        rateLimitsByLimitId: Object.fromEntries(buckets.map(([id, value]) => [id, bucketOf(value)])),
+      }
+    }
     if (call.method === 'project/list') {
       return sanitizeProjectList(await this.callUpstream(call.method, call.params))
     }
@@ -388,7 +421,9 @@ export class CodexRemoteDomain {
     if (call.method === 'thread/start') {
       const cwd = await this.requireCodexWorkspacePath(call.params.cwd as string)
       assertCurrent()
-      const permission = codexPermission(call.params, 'workspace-write')
+      // [codex-remote-hook] Support honoring host default permissions via useHostPermissions
+      const { useHostPermissions, ...startParams } = call.params
+      const permission = codexPermission(startParams, useHostPermissions ? undefined : 'workspace-write')
       const result = await this.callUpstream(call.method, {
         ...permission.params,
         cwd,
@@ -466,6 +501,52 @@ export class CodexRemoteDomain {
     if (threadId !== undefined) {
       this.rememberThread(connectionId, threadId)
       if (allowedThread !== undefined) this.rememberThreadMeta(threadId, allowedThread.thread, allowedThread.cwd)
+    }
+    // [codex-remote-hook] Model defaults, chunked attachment upload, goals & thread settings
+    if (call.method === 'dsh/modelDefaults') {
+      const cwd = call.params.cwd === undefined ? undefined : await this.requireCodexWorkspacePath(call.params.cwd as string)
+      assertCurrent()
+      const res = await this.callUpstream('config/read', { cwd, includeLayers: false }) as { config?: Record<string, unknown> }
+      assertCurrent()
+      const config = res?.config ?? {}
+      return {
+        model: typeof config.model === 'string' ? config.model : null,
+        effort: typeof config.model_reasoning_effort === 'string' ? config.model_reasoning_effort : null,
+        serviceTier: typeof config.service_tier === 'string' ? config.service_tier : null,
+      }
+    }
+    if (call.method === 'dsh/attachmentUpload') {
+      const cwd = threadId === undefined ? call.params.cwd as string : allowedThread?.cwd
+      const root = await this.requireCodexWorkspacePath(cwd as string)
+      assertCurrent()
+      try {
+        return await uploadAttachment(this.peerDeviceIds.get(connectionId) ?? connectionId, root, call.params as unknown as AttachmentUploadArgs)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === 'ENOSPC' || code === 'EDQUOT') throw new RpcError('ATTACHMENT_DISK_FULL', 'The host has insufficient space.')
+        if (code === 'EACCES' || code === 'EPERM') throw new RpcError('ATTACHMENT_ACCESS_DENIED', 'The upload destination is not writable.')
+        throw new RpcError('ATTACHMENT_CONFLICT', 'Start a new transfer for this attachment.')
+      }
+    }
+    if (call.method === 'thread/settings/update' || call.method === 'thread/goal/set' || call.method === 'thread/goal/clear') {
+      const owner = this.turnOwners.get(threadId!)
+      const peerDeviceId = this.peerDeviceIds.get(connectionId) ?? connectionId
+      if (owner !== undefined && owner.connectionId !== connectionId && owner.peerDeviceId !== peerDeviceId) {
+        throw new RpcError('CODEX_THREAD_BUSY', 'Another Remote client is writing to this CodeX thread.')
+      }
+      if (call.method === 'thread/settings/update') {
+        if (this.hasPendingApprovalForThread(threadId!)) {
+          throw new RpcError('CODEX_THREAD_BUSY', 'Resolve pending CodeX approvals before changing permissions.')
+        }
+        const permission = codexPermission(call.params)
+        const result = await this.callUpstream(call.method, {
+          ...permission.params,
+          ...codexTurnPermissionParams(permission, allowedThread?.cwd),
+        })
+        assertCurrent()
+        await this.publishPermission(threadId!, codexTurnPermissionParams(permission, allowedThread?.cwd))
+        return result
+      }
     }
 
     if (call.method === 'thread/resume' && call.params.permissionPreset !== undefined) {
@@ -591,6 +672,18 @@ export class CodexRemoteDomain {
         this.attention?.onSessionRunning(this.attentionSessionInfo(threadId))
         if (call.params.permissionPreset !== undefined) {
           await this.publishPermission(threadId, codexTurnPermissionParams(permission, allowedThread?.cwd))
+        }
+      }
+      // [codex-remote-hook] Advertise Codex Remote capability flags on model/list
+      if (call.method === 'model/list' && isRecord(result)) {
+        return {
+          ...result,
+          remoteServiceTierForTurn: true,
+          remoteApprovalsReviewerForTurn: true,
+          remoteGoalMode: true,
+          remoteAttachmentUpload: true,
+          remoteModelDefaults: true,
+          remoteHostPermissions: true,
         }
       }
       return result

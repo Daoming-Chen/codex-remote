@@ -27,7 +27,7 @@ export interface DispatchRequest {
   operationId?: string|null;
   depth?: number;
   blockedByDispatchId?: string|null;
-  goalStatus?: 'active'|'paused'|'blocked'|'usage_limited'|'budget_limited'|'complete'|null;
+  goalStatus?: 'active'|'paused'|'blocked'|'usage_limited'|'budget_limited'|'complete'|'failed'|'cancelled'|null;
   liveActivity?: string|null;
   changedFiles?: string[];
   from: SessionRef;
@@ -91,6 +91,8 @@ export interface RuntimeTurn {
   status: string;
   session?: string | null;
   thread?: string | null;
+  turn?: string | null;
+  changedFiles?: string[];
   answer?: string;
   text?: string;
   error?: string;

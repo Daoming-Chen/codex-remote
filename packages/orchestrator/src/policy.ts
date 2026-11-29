@@ -16,5 +16,5 @@ export function hasWritePathOverlap(a?:string[],b?:string[]){
 export function checkConcurrencyLimits({records,chainId,parentDepth,policy}:{records:DispatchRecord[],chainId:string,parentDepth:number,policy:Partial<DispatchPolicy>}){
   if(parentDepth+1>(policy.maxDepth??1))throw Object.assign(Error('超过派生深度'),{code:'MAX_DEPTH_EXCEEDED',httpStatus:409});
   if(records.filter(r=>r.chainId===chainId&&!['done','failed','rejected','stopped'].includes(r.status)).length>=(policy.maxThreads??4))
-    throw Object.assign(Error('活跃 Worker 已达上限'),{code:'AGENT_LIMIT_REACHED',httpStatus:429});
+    throw Object.assign(Error('活跃 Agent 已达上限'),{code:'AGENT_LIMIT_REACHED',httpStatus:429});
 }

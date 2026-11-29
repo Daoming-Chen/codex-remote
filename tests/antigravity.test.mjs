@@ -6,6 +6,7 @@ import {join,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createAntigravity} from '../apps/receiver/src/antigravity.mts';
+import {createAttentionBridge} from '../web/transport.mjs';
 import {readAntigravityUsage} from '../scripts/host-compat/antigravity-usage.mjs';
 
 async function fixture(t,acp){
@@ -132,6 +133,26 @@ test('duplicate submissions share one native turn and permission decisions are b
   await request('stop',{id});
   await waitForJob(request,id,j=>j.status==='stopped');
   await request('submit',body);assert.equal(prompts,1);
+});
+
+test('Antigravity accepts exactly 2 MiB across inline images and rejects one byte more',async t=>{
+  let received,emit;
+  const request=await fixture(t,{
+    createSession:async()=>({sessionId:'image-budget'}),
+    openStream:async(_session,callback)=>{emit=callback;return {close:async()=>{}}},
+    prompt:async(_session,_text,_signal,images)=>{
+      received=images;
+      emit({frame:{method:'session/update',params:{update:{sessionUpdate:'prompt_completed',stopReason:'end_turn'}}}});
+    }
+  });
+  const data=Buffer.alloc(1024*1024).toString('base64');
+  const images=['data:image/png;base64,'+data,'data:image/webp;base64,'+data];
+  const body={id:crypto.randomUUID(),cwd:'/project',prompt:'',images};
+  await assert.rejects(request('submit',{...body,images:[...images,'data:image/png;base64,AA==']}),
+    {httpStatus:400,message:/2 MiB/});
+  await request('submit',body);
+  await waitForJob(request,body.id,job=>job.status==='done');
+  assert.deepEqual(received,[{type:'image',mimeType:'image/png',data},{type:'image',mimeType:'image/webp',data}]);
 });
 
 test('a lost prompt acknowledgement reconciles the host history without sending again',async t=>{
@@ -288,4 +309,87 @@ test('Antigravity auto-approves tool permission requests by default without bloc
   assert.equal(done.approval, null);
   assert.equal(done.text, 'all done');
   assert.deepEqual(responses, [{handle: 'perm-1', decision: 'allow-once'}]);
+});
+
+test('createAttentionBridge tracks Host attention.follow push transitions for Codex and Antigravity', async () => {
+  const rpcCalls = [];
+  const eventHandlers = new Set();
+  const fakeClient = {
+    rpc: async (method, params) => {
+      rpcCalls.push({method, params});
+      return {
+        revision: 1,
+        items: [
+          {id: 'session:codex:codex:t-1', backend: 'codex', sessionId: 'codex:t-1', workspaceId: 'codex:cwd:/repo', sessionTitle: 'Codex task', status: 'running', updatedAt: 100},
+          {id: 'session:harness:h-1', backend: 'harness', sessionId: 'h-1', status: 'running', updatedAt: 100},
+        ],
+      };
+    },
+    onEvent: handler => {
+      eventHandlers.add(handler);
+      return () => eventHandlers.delete(handler);
+    },
+  };
+  const emit = data => {
+    for (const handler of eventHandlers) handler({event: 'attention.follow.event', data});
+  };
+  const bridge = createAttentionBridge(fakeClient);
+  const received = [];
+  const unsub = bridge.follow(update => received.push(update));
+  await delay(10);
+  assert.equal(rpcCalls.length, 1);
+  assert.deepEqual(rpcCalls[0], {method: 'attention.follow', params: {enabled: true}});
+  assert.equal(received.length, 1);
+  assert.deepEqual(received[0], {agent: 'codex', sessionId: 't-1', status: 'running', title: 'Codex task', cwd: '/repo', updatedAt: 100});
+
+  // Approval pending raises priority above running; resolving approval returns to running (not cancelled).
+  emit({type: 'upsert', item: {id: 'codex:approval:h1', backend: 'codex', sessionId: 'codex:t-1', status: 'waiting_approval', updatedAt: 110}});
+  assert.equal(received.at(-1).status, 'waiting_approval');
+  emit({type: 'remove', itemId: 'codex:approval:h1'});
+  assert.equal(received.at(-1).status, 'running');
+
+  // Completion transitions to completed; subsequent ackUnread remove does not emit cancelled.
+  emit({type: 'upsert', item: {id: 'session:codex:codex:t-1', backend: 'codex', sessionId: 'codex:t-1', status: 'completed_unread', updatedAt: 120}});
+  assert.equal(received.at(-1).status, 'completed');
+  const countBeforeAck = received.length;
+  emit({type: 'remove', itemId: 'session:codex:codex:t-1'});
+  assert.equal(received.length, countBeforeAck);
+
+  // Antigravity ACP running -> cancelled via remove.
+  emit({type: 'upsert', item: {id: 'session:acp:antigravity:antigravity:s-1', backend: 'acp', acpAdapter: 'antigravity', sessionId: 'antigravity:s-1', workspaceId: 'antigravity:cwd:/agy', sessionTitle: 'AGY task', status: 'running', updatedAt: 130}});
+  assert.deepEqual(received.at(-1), {agent: 'antigravity', sessionId: 's-1', status: 'running', title: 'AGY task', cwd: '/agy', updatedAt: 130});
+  emit({type: 'remove', itemId: 'session:acp:antigravity:antigravity:s-1'});
+  assert.equal(received.at(-1).status, 'cancelled');
+  assert.equal(received.at(-1).agent, 'antigravity');
+  assert.equal(received.at(-1).sessionId, 's-1');
+
+  unsub();
+  bridge.close();
+});
+
+test('createAntigravity emits real-time status transitions for running, approval, and completion', async t => {
+  const path = await mkdtemp(join(tmpdir(), 'receiver-acp-status-'));
+  t.after(() => rm(path, {recursive: true, force: true}));
+  const statuses = [];
+  let reply;
+  const acp = {
+    sessionModes: async () => ({availableModes: []}),
+    createSession: async () => ({sessionId: 'status-session'}),
+    openStream: async (_session, callback) => { reply = callback; return {close: async () => {}}; },
+    prompt: async () => {
+      reply({frame: {method: 'session/request_permission', params: {requestHandle: 'perm-status', toolName: 'Shell'}}});
+      return {stopReason: 'in_progress'};
+    },
+    respond: async () => {
+      reply({frame: {method: 'session/update', params: {update: {sessionUpdate: 'prompt_completed', stopReason: 'end_turn'}}}});
+    },
+  };
+  const request = createAntigravity(async () => ({antigravity: acp}), pathToFileURL(path + sep), () => {}, update => statuses.push(update));
+  const id = crypto.randomUUID();
+  await request('submit', {id, cwd: '/project', prompt: 'status push test', autoApprove: false});
+  const pending = await waitForJob(request, id, job => job.approval);
+  await request('answer', {id, token: pending.approval.token, decision: 'allow-once'});
+  await waitForJob(request, id, job => job.status === 'done');
+  assert.deepEqual(statuses.map(s => s.status), ['running', 'waiting_approval', 'running', 'completed']);
+  assert(statuses.every(s => s.agent === 'antigravity' && s.sessionId === 'status-session' && s.jobId === id));
 });

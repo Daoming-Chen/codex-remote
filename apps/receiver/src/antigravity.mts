@@ -6,6 +6,21 @@ const backend='antigravity';
 const uuid=/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const sessionKey=/^[a-zA-Z0-9_-]{1,256}$/;
 const active=job=>job.status==='preparing'||job.status==='running';
+const maxImageBytes=2*1024*1024;
+const imageData=/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+export function validImages(images){
+  if(!Array.isArray(images))return false;
+  let total=0;
+  for(const url of images){
+    if(typeof url!=='string'||!imageData.test(url))return false;
+    const length=url.length-url.indexOf(',')-1;
+    const padding=url.endsWith('==')?2:url.endsWith('=')?1:0;
+    if(padding?length%4!==0:length%4===1)return false;
+    total+=Math.floor(length*3/4)-padding;
+    if(total>maxImageBytes)return false
+  }
+  return true
+}
 function requireValue(condition,message,status=400){
   if(!condition)throw Object.assign(new Error(message),{httpStatus:status});
 }
@@ -99,13 +114,26 @@ function messages(events){
   finish();return rows;
 }
 
-export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
+export function createAntigravity(openRemote,stateDir,onCompleted=()=>{},onStatus=()=>{}){
   const live=new Map(),queued=new Map(),submissions=new Map(),answers=new Map();
   // The host allows only a bounded number of concurrent history transfers.
   const histories=new Map();
   let historyQueue=Promise.resolve();
   const folder=new URL('antigravity/',stateDir);
   const file=id=>new URL(id+'.json',folder);
+  function emitStatus(job,status){
+    try{
+      onStatus({
+        agent:'antigravity',
+        sessionId:job.session||null,
+        jobId:job.id,
+        status,
+        title:(job.prompt||'').trim().slice(0,60)||'Antigravity 任务',
+        cwd:job.cwd||'',
+        updatedAt:Date.now()
+      })
+    }catch{}
+  }
   async function store(job){
     const temp=new URL(randomUUID()+'.tmp',folder);
     await writeFile(temp,JSON.stringify(job),{mode:0o600});
@@ -231,6 +259,7 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
           job.autoApprove=['auto','yolo','full-auto','bypassPermissions'].includes(effectiveMode);
         }
         job.status='running';await store(job);
+        emitStatus(job,'running');
       }
       for(;;){
         let stream;
@@ -250,6 +279,7 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
               const approval={token,title:params.toolCall?.title||params.toolName||'操作审批',
                 detail:params.reason||JSON.stringify(params.toolCall?.rawInput||{})};
               answers.set(token,{acp,handle:params.requestHandle,job,approval});job.approval??=approval;
+              emitStatus(job,'waiting_approval');
             }
             if(frame.method!=='session/update')return;
             if(update.sessionUpdate==='prompt_completed'&&!job.rows?.length&&Array.isArray(update.catchUp)){
@@ -272,6 +302,10 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
                 job.rows=rows.slice(index+1);job.text=job.rows.filter(r=>r.role==='assistant').map(row=>row.text).join('\n');resolve('end_turn');
               }else resolve({error:'主机没有返回本轮完成记录，请查看会话历史。'});
             }
+            if(job.reconnecting){
+              delete job.reconnecting;
+              if(job.activity==='正在重新连接主机…')delete job.activity;
+            }
           }
           const outcome=await terminal;
           if(outcome!=='disconnected'){
@@ -284,11 +318,13 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
           clearApprovals(job);
           await stream?.close().catch(()=>{});
         }
+        job.reconnecting=true;
         job.activity='正在重新连接主机…';
         await delay(2000);
       }
     }catch(error){finalStatus='error';job.error=error.message}
     finally{
+      delete job.reconnecting;
       try{
         await store({...job,status:finalStatus});
         live.delete(job.id);
@@ -296,6 +332,7 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
         job.status='error';job.error='未能保存主机任务结果：'+error.message;
         throw error;
       }
+      emitStatus(job,finalStatus==='done'?'completed':finalStatus==='stopped'?'cancelled':'failed');
       if(finalStatus==='done')await onCompleted({...job,status:finalStatus});
       await advanceQueue(job,finalStatus);
     }
@@ -305,7 +342,8 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
     requireValue(typeof id==='string'&&uuid.test(id)&&typeof cwd==='string'&&cwd.trim()&&cwd.length<=4096,'请选择主机上的项目目录');
     requireValue(!session||sessionKey.test(session),'无效会话');
     requireValue(typeof prompt==='string'&&Buffer.byteLength(prompt)<=16000&&Array.isArray(images)&&images.length<=4&&
-      images.every(i=>typeof i==='string'&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/.test(i))&&(prompt.trim()||images.length),'消息或图片无效');
+      (prompt.trim()||images.length),'消息或图片无效');
+    requireValue(validImages(images),'仅支持总计 2 MiB 以内的 PNG、JPEG 和 WebP 图片');
     if(submissions.has(id)){await submissions.get(id);return {id}}
     const reservation=(async()=>{
       await mkdir(folder,{recursive:true});
@@ -404,7 +442,8 @@ export function createAntigravity(openRemote,stateDir,onCompleted=()=>{}){
       requireValue(['allow-once','reject-once'].includes(body.decision),'无效决定');
       entry.sending=true;
       try{await entry.acp.respond(entry.handle,body.decision);answers.delete(body.token);
-        entry.job.approval=[...answers.values()].find(next=>next.job===entry.job)?.approval||null}
+        entry.job.approval=[...answers.values()].find(next=>next.job===entry.job)?.approval||null;
+        emitStatus(entry.job,entry.job.approval?'waiting_approval':'running')}
       finally{entry.sending=false}
       return {ok:true};
     }

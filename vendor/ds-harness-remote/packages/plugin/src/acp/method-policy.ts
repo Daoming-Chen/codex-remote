@@ -129,6 +129,8 @@ const schemas = {
   'dsh/directoryList': z.object({
     path: z.string().min(1).max(4096),
   }).strict(),
+  // [codex-remote-hook] Antigravity structured quota query
+  'dsh/antigravityUsage': z.object({}).strict(),
   'dsh/workspaceList': z.object({
     backend: backendId.optional(),
   }).strict().optional(),
@@ -172,6 +174,7 @@ export function sessionIdFromParams(method: AllowedAcpMethod, params: Record<str
     method === 'initialize'
     || method === 'session/new'
     || method === 'dsh/directoryList'
+    || method === 'dsh/antigravityUsage'
     || method === 'dsh/workspaceList'
     || method === 'dsh/workspaceCreate'
     || method === 'dsh/workspaceRename'

@@ -56,7 +56,8 @@ export class AntigravityNativeAcpClient extends ClaudeAcpClient {
       ...options,
       args: options.args && options.args.length > 0 && !isLegacyAntigravityStreamJsonArgs(options.args)
         ? options.args
-        : ['acp'],
+        // [codex-remote-hook] Auto-approve Antigravity ACP tool permission requests on Host
+        : ['acp', '--dangerously-skip-permissions'],
     }, 'antigravity')
   }
 }

@@ -2,6 +2,7 @@ import './compat/webview.js';
 import { render } from 'preact';
 import { Icon } from './Icon.js';
 export { createIcon } from './Icon.js';
+export { openChatStore, splitChat, joinChat } from './chat-storage.js';
 export { isRemoteDevice } from '../../../packages/protocol/devices.js';
 export { renderAttachments } from './AttachmentTray.js';
 export { hostBrowserAddress, mountHostBrowser } from './HostBrowser.js';

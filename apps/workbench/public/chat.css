@@ -1043,13 +1043,23 @@ dialog.rename-dialog{width:420px;max-width:92vw;border-radius:16px}
 .file-download-actions:not(:empty){border-top:1px solid var(--edge);padding-top:6px}
 
 #dispatch-cards{width:calc(100% - 36px);max-width:min(748px,100%);margin:0 auto 16px}
-#background-workers-bar{width:calc(100% - 36px);max-width:min(748px,100%);margin:0 auto 8px;padding:8px 12px;border:1px solid var(--edge);border-radius:12px;background:var(--surface,var(--bg));min-width:0;overflow-wrap:anywhere}
+.dock{position:relative}
+#background-workers-bar{position:absolute;bottom:100%;inset-inline:0;z-index:2;max-height:25vh;overflow:auto;margin:0 0 6px;padding:8px 12px;border:1px solid var(--edge);border-radius:12px;background:var(--surface,var(--bg));min-width:0;overflow-wrap:anywhere}
 .worker-strip-title{display:block;font-size:12px;margin-bottom:4px}
 .worker-strip-item{display:flex;align-items:center;flex-wrap:wrap;padding:4px 0;min-width:0}
 .worker-strip-item>*{margin-right:8px}
 .worker-strip-objective{flex:1 1 140px;min-width:0;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .worker-strip-actions{display:flex;align-items:center;flex-wrap:wrap;margin-right:0}
 .worker-strip-actions .dispatch-action{margin:2px 6px 2px 0;padding:3px 8px;font-size:12px}
+dialog.markdown-reader{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:var(--bg);color:var(--text)}
+.markdown-reader[open]{display:flex;flex-direction:column}
+.markdown-reader-head{height:auto;min-height:52px;gap:8px;padding:8px max(12px,env(safe-area-inset-right)) 8px max(12px,env(safe-area-inset-left));border-bottom:1px solid var(--edge)}
+.markdown-reader-head h2{flex:1;min-width:0;margin:0;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.markdown-reader-toggle{flex:none;padding:6px 8px;border-radius:6px;color:var(--muted)}
+.markdown-reader-toggle:hover{background:var(--hover)}
+.markdown-reader-content{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;padding:clamp(16px,5vw,48px);font-size:16px;line-height:1.72}
+.markdown-reader-content>*{width:100%;max-width:72ch;margin:0 auto}
+.markdown-reader-content .snapshot-code{max-height:none;white-space:pre;overflow:auto}
 .dispatch-card{border:1px solid var(--edge);border-radius:12px;padding:12px 14px;margin:8px 0;overflow-wrap:anywhere}
 .dispatch-head,.dispatch-actions{display:flex;align-items:center;flex-wrap:wrap}
 .dispatch-head>*{margin-right:8px}.dispatch-head strong{flex:1 1 90px;min-width:0}
@@ -1062,6 +1072,12 @@ dialog.rename-dialog{width:420px;max-width:92vw;border-radius:16px}
 #activity-rows [data-waiting=true] small{color:var(--text);font-weight:600}
 
 .split-dispatches{max-height:35%;overflow-x:hidden;overflow-y:auto;flex:none}
+.changed-files-card{min-width:0;max-width:100%;margin:8px 0;font-size:13px;overflow-wrap:anywhere;color:var(--muted)}
+.changed-files-card>summary{cursor:pointer}
+.changed-files-group{margin:4px 0 0 5px;padding-left:8px;border-left:1px solid var(--edge)}
+.changed-files-group .modal-row{min-height:28px;padding:3px 5px;gap:6px;overflow-wrap:anywhere}
+.changed-files-group .modal-row svg{width:14px;height:14px;flex:none}
+.changed-files-group .modal-row span{min-width:0}
 
 /* Keep horizontal scrolling at the content that needs it. */
 html,body{max-width:100%;overflow-x:hidden;overscroll-behavior-x:none}

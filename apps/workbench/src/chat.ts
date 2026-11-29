@@ -43,7 +43,7 @@ function dispatchComposer(chat,text=''){
   body.append(label,field,submit);field.focus()
 }
 function delegateButton(chat,text=''){
-  return btn('派给另一助手（复用常驻会话）','share',()=>dispatchComposer(chat,text))
+  return btn('派给另一助手','share',()=>dispatchComposer(chat,text))
 }
 function openDispatchSession(r,source=false){
   const ref=source?r.from:r.to;if(!ref.sessionId)return;
@@ -56,18 +56,38 @@ function openDispatchSession(r,source=false){
 }
 function renderDispatchCards(){
   renderSessionDispatches($('dispatch-cards'),current());
-  renderSessionDispatches($('background-workers-bar'),current(),true);
+  renderBackgroundAgents();
   if(visibleSideChat?.workspace)renderSessionDispatches(visibleSideChat.dispatchCards,visibleSideChat.chat)
 }
-function renderSessionDispatches(root,chat,compact=false){
+function renderBackgroundAgents(){
+  const pane=$('scroller'),viewport=pane.getBoundingClientRect(),visible=new Set();
+  if(viewport.width&&viewport.height){
+    for(const card of $('dispatch-cards').children){
+      const rect=card.getBoundingClientRect();
+      if(Math.min(viewport.bottom,rect.bottom,innerHeight)>Math.max(viewport.top,rect.top,0)&&
+         Math.min(viewport.right,rect.right,innerWidth)>Math.max(viewport.left,rect.left,0))
+        visible.add(card.dataset.id)
+    }
+  }
+  renderSessionDispatches($('background-workers-bar'),current(),visible)
+}
+let backgroundAgentsFrame=0;
+function scheduleBackgroundAgents(){
+  if(backgroundAgentsFrame)return;
+  backgroundAgentsFrame=requestAnimationFrame(()=>{backgroundAgentsFrame=0;renderBackgroundAgents()})
+}
+$('scroller').addEventListener('scroll',scheduleBackgroundAgents,{passive:true});
+new ResizeObserver(scheduleBackgroundAgents).observe($('scroller'));
+function renderSessionDispatches(root,chat,visible=null){
   if(!root||!chat)return;
-  const from=sessionRef(chat),records=[...dispatches.values()].filter(r=>r.from.agent===from.agent&&r.from.sessionId===from.sessionId&&(!compact||['running','queued','waiting_approval','awaiting_confirm'].includes(r.status)));
+  const from=sessionRef(chat),records=[...dispatches.values()].filter(r=>r.from.agent===from.agent&&r.from.sessionId===from.sessionId&&
+    (!visible||!dispatchEnded(r)&&!visible.has(r.id)));
   const activeChains=new Set([...dispatches.values()].filter(r=>!dispatchEnded(r)&&!r.cancelRequested).map(r=>r.chainId));
   const key=JSON.stringify([records,records.map(r=>activeChains.has(r.chainId))]);
   if(key===dispatchCardKeys.get(root))return;
   dispatchCardKeys.set(root,key);root.replaceChildren();root.hidden=!records.length;
-  if(compact){
-    if(records.length)root.append(element('strong','worker-strip-title','后台子 Worker · '+records.length));
+  if(visible){
+    if(records.length)root.append(element('strong','worker-strip-title','后台子 Agent · '+records.length));
     for(const r of records){
       const row=element('div','worker-strip-item');row.dataset.status=r.status;row.dataset.id=r.id;
       const label=r.cancelRequested&&!dispatchEnded(r)?'正在停止':r.status==='running'&&r.goalStatus==='active'?'Goal 运行中':dispatchLabels[r.status];
@@ -87,9 +107,11 @@ function renderSessionDispatches(root,chat,compact=false){
     card.dataset.status=r.status;card.dataset.id=r.id;
     const label=r.cancelRequested&&!dispatchEnded(r)?'正在停止':r.status==='done'&&r.returnJobId?'已回传':r.status==='running'&&r.goalStatus==='active'?'Goal 运行中':dispatchLabels[r.status];
     const time=element('small','quiet');time.dataset.started=String(r.createdAt);if(r.completedAt)time.dataset.ended=String(r.completedAt);
-    head.append(sessionAgentBadge(dispatchChatItem(r.to)),element('strong','','子 Worker · '+r.objective),element('span','dispatch-status',label),time);
+    head.append(sessionAgentBadge(dispatchChatItem(r.to)),element('strong','','子 Agent · '+r.objective),element('span','dispatch-status',label),time);
     card.append(head);
-    if(r.liveActivity||r.changedFiles?.length)card.append(element('small','quiet',[r.liveActivity,r.changedFiles?.length&&('修改 '+r.changedFiles.length+' 个文件')].filter(Boolean).join(' · ')));
+    if(r.liveActivity)card.append(element('small','quiet',r.liveActivity));
+    const changes=changedFilesCard(r.changedFiles,r.to.cwd,current());
+    if(changes)card.append(changes);
     if(r.to.agent==='codex'&&r.permission==='danger-full-access')head.append(element('small','quiet','完全访问'));
     if(!dispatchEnded(r)&&!r.cancelRequested)actions.append(dispatchButton('打断',async()=>receiveDispatch(await orchestratorApi('interrupt',{id:r.id}))));
     const decide=async(decision,token?)=>receiveDispatch(await orchestratorApi('approve',{id:r.id,decision,token}));
@@ -262,16 +284,17 @@ function nativePermissions(){
   return permissionCapability
 }
 if(devicePath)void nativePermissions().catch(()=>{});
-function scopedStorage(storage){
-  const prefix=deviceScope?'receiver:'+deviceScope+':':'';
+function scopedStorage(storage,scope=deviceScope){
+  const prefix=scope?'receiver:'+scope+':':'';
   return {
-    getItem:name=>storage.getItem(prefix+name),
+    getItem:name=>{try{return storage.getItem(prefix+name)}catch{return null}},
     setItem:(name,value)=>storage.setItem(prefix+name,value),
-    removeItem:name=>storage.removeItem(prefix+name),
-    keys:()=>Object.keys(storage).filter(name=>name.startsWith(prefix)).map(name=>name.slice(prefix.length))
+    removeItem:name=>{try{storage.removeItem(prefix+name)}catch{}},
+    keys:()=>{try{return Object.keys(storage).filter(name=>name.startsWith(prefix)).map(name=>name.slice(prefix.length))}catch{return []}}
   }
 }
-const chatStorage=scopedStorage(window.localStorage),pageStorage=scopedStorage(window.sessionStorage);
+function browserStorage(name){try{return window[name]}catch{return null}}
+const chatStorage=scopedStorage(browserStorage('localStorage')),pageStorage=scopedStorage(browserStorage('sessionStorage'));
 const nativeDraftId=id=>deviceScope?deviceScope+':'+id:id;
 const key='tim-ser-chats-v2',legacy='tim-ser-local-chat-v1',mobile=matchMedia('(max-width:800px)'),dark=matchMedia('(prefers-color-scheme:dark)');
 const effortNames={none:'无',minimal:'极低',low:'轻度',medium:'中',high:'高',xhigh:'极高',max:'Max',ultra:'Ultra',persistent:'持续'};
@@ -289,8 +312,23 @@ function readStoredObject(raw){
     return value&&typeof value==='object'&&!Array.isArray(value)?value:null
   }catch{return null}
 }
+function isLargeInlineImage(value){
+  return typeof value==='string'&&value.length>256*1024&&/^data:image\/(png|jpeg|webp);base64,/.test(value)
+}
+// Read the old inline-image references before removing legacy records.
+function readChatRecord(raw){
+  const images=[];
+  try{
+    return JSON.parse(raw,(_,value)=>{
+      if(isLargeInlineImage(value))images.push(value);
+      else if(Number.isInteger(value?.inlineImageIndex)&&Object.keys(value).length===1&&images[value.inlineImageIndex])
+        return images[value.inlineImageIndex];
+      return value
+    })
+  }catch{return null}
+}
 let db=readStoredObject(chatStorage.getItem(key));
-const chatPrefix='tim-ser-chat-record:',savedChats=new Map();
+const chatPrefix='tim-ser-chat-record:';
 const draftPrefix='tim-ser-chat-draft:',savedDrafts=new Map();
 const resumeCursorKey='tim-ser-resume-cursor';
 const savedAttachmentLists=new WeakMap();
@@ -300,26 +338,34 @@ if(db?.chatStorage===1||Array.isArray(db?.chats)||storedChatKeys.length){
   const chats=new Map((Array.isArray(db.chats)?db.chats:[]).filter(chat=>chat?.id&&Array.isArray(chat.messages)).map(chat=>[chat.id,chat]));
   for(const name of storedChatKeys){
     const raw=chatStorage.getItem(name);
-    const chat=readStoredObject(raw);
+    const chat=readChatRecord(raw);
     if(!chat?.id||name!==chatPrefix+chat.id||!Array.isArray(chat.messages))continue;
-    chats.set(chat.id,chat);savedChats.set(chat.id,raw)
+    chats.set(chat.id,chat)
   }
   db.chats=[...chats.values()];
   if(!chats.has(db.active))db.active=db.chats[0]?.id;
   if(!db.chats.length)db=null
 }
-if(!Array.isArray(db?.chats)){const c=newChat(),old=readStoredObject(chatStorage.getItem(legacy));if(old&&Array.isArray(old.messages)){Object.assign(c,{messages:old.messages,pending:old.pending||null,parent:old.parent||null});c.title=c.messages.find(m=>m?.role==='user')?.text?.slice(0,45)||c.title}db={active:c.id,chats:[c],theme:'system',collapsed:false}}
-for(const c of db.chats){
+if(!Array.isArray(db?.chats)){
+  const c=newChat(),old=readStoredObject(chatStorage.getItem(legacy));
+  if(old&&Array.isArray(old.messages)){Object.assign(c,old,{id:'legacy-local',files:old.files||[]});c.title=c.messages.find(m=>m?.role==='user')?.text?.slice(0,45)||c.title}
+  if(db?.chatStorage===2&&db.active)c.id=db.active;
+  db={theme:'system',collapsed:false,...db,active:c.id,chats:[c]}
+}
+function restoreChatDraft(c){
   if(c.pending)c.activeTurn=null;
   const draft=window.ReceiverDrafts?.read(nativeDraftId(c.id))??chatStorage.getItem(draftPrefix+c.id);
   if(draft!==null){c.draft=draft;savedDrafts.set(c.id,draft)}
-  else c.draft??='';
+  else c.draft??=c.migrationDraft||'';
+  delete c.migrationDraft;
   if(!Array.isArray(c.files))c.files=c.file?[c.file]:[];
   const attachments=readStoredObject(window.ReceiverDrafts?.readAttachments?.(nativeDraftId(c.id)));
   if(Array.isArray(attachments?.files)&&attachments.pending===(c.pending||null))c.files=attachments.files;
   if(attachments?.pending===(c.pending||null)||(!attachments&&!c.files.length))savedAttachmentLists.set(c,c.files);
   delete c.file;delete c.steering
+  for(const side of c.sideChats||(c.sideChat?[c.sideChat]:[]))restoreChatDraft(side)
 }
+for(const c of db.chats)restoreChatDraft(c);
 const readingFiles=new WeakMap();
 const attachmentQueues=new WeakMap();
 const uploadProgress=new WeakMap();
@@ -373,40 +419,186 @@ function persistDraft(chat){
   const text=chat.draft||'';
   if((savedDrafts.get(chat.id)||'')===text)return;
   pageStorage.removeItem(resumeCursorKey+':'+chat.id);
-  window.ReceiverDrafts?.write(nativeDraftId(chat.id),text);
-  if(text)chatStorage.setItem(draftPrefix+chat.id,text);
-  else chatStorage.removeItem(draftPrefix+chat.id);
+  const id=nativeDraftId(chat.id);
+  try{window.ReceiverDrafts?.write(id,text)}catch{/* The browser can still save the draft. */}
+  try{
+    if(text)writeChatStorage(draftPrefix+chat.id,text);
+    else chatStorage.removeItem(draftPrefix+chat.id)
+  }catch(error){if(window.ReceiverDrafts?.read(id)!==text)throw error}
   savedDrafts.set(chat.id,text)
 }
-function storageFull(){$('notice').textContent='浏览器存储已满，当前对话只保存在此页面。'}
-function save(){
+const chatStore=WorkbenchComponents.openChatStore(window.__codexRemoteStorageTest);
+const cacheStubs=new WeakSet(),cacheReads=new WeakMap(),cacheSaves=new WeakMap(),accessedChats=new WeakMap();
+let storageReady=false,storageAvailable=true,saveTail=Promise.resolve();
+let saveQueued=false;
+function storageWarning(text){
+  $('notice').textContent=text;
+  toast(text)
+}
+function writeChatStorage(name,value){chatStorage.setItem(name,value)}
+function legacyAgyRecords(storage){
+  let rows;
+  try{rows=JSON.parse(storage.getItem('antigravity:chats')||'[]')}catch{return []}
+  return Array.isArray(rows)?rows.filter(c=>c?.id&&Array.isArray(c.messages)).map(c=>{
+    const messages=c.messages.slice();
+    if(c.outbox)messages.push({role:'user',text:c.outbox.prompt,images:c.outbox.images,submissionId:c.outbox.id});
+    return {...newChat(),id:c.id,harness:'antigravity',cwd:c.cwd,agySession:c.session,title:c.title,
+      draft:c.outbox?'':c.draft,files:(c.outbox?[]:c.images||[]).map((url,i)=>({name:'图片 '+(i+1),url})),messages,
+      agyOutbox:c.outbox,pending:c.pending,agyModel:c.model,agyMode:c.mode,error:c.error}
+  }):[]
+}
+function storageScopes(){
+  const scopes=new Set([deviceScope,'']);
+  try{for(const name of Object.keys(window.localStorage)){
+    const scope=/^receiver:([a-f0-9]{64}):/.exec(name)?.[1];
+    if(scope)scopes.add(scope)
+  }}catch{}
+  return scopes
+}
+async function migrateChatStorage(scope,storage){
+  const metadataRaw=storage.getItem(key),metadata=readStoredObject(metadataRaw);
+  const agyRaw=storage.getItem('antigravity:chats'),legacyRaw=storage.getItem(legacy);
+  const drafts=new Map(),indexed=await chatStore.list(scope),known=new Map(indexed.map(row=>[row.id,row]));
+  const records=new Map(legacyAgyRecords(storage).map(chat=>[chat.id,chat]));
+  const old=readStoredObject(legacyRaw);
+  if(Array.isArray(old?.messages))records.set('legacy-local',{...newChat(),...old,id:'legacy-local',
+    title:old.messages.find(row=>row.role==='user')?.text?.slice(0,45)||'新聊天'});
+  for(const chat of Array.isArray(metadata?.chats)?metadata.chats:[])if(chat?.id&&Array.isArray(chat.messages))records.set(chat.id,chat);
+  const oldKeys=new Map();
+  for(const name of storage.keys())if(name.startsWith(chatPrefix)){
+    const raw=storage.getItem(name),chat=readChatRecord(raw);
+    if(chat?.id&&Array.isArray(chat.messages)){
+      records.set(chat.id,chat);oldKeys.set(name,raw)
+    }
+  }
+  for(const [id,chat] of records){
+    const draft=storage.getItem(draftPrefix+id)??chat.draft;
+    if(draft&&storage.getItem(draftPrefix+id)===null)drafts.set(id,draft);
+    const data=WorkbenchComponents.splitChat({...chat,draft},false,true);
+    if(known.has(id)&&(known.get(id).sizeBytes||!data.cacheEligible||!(chat.messages.length||chat.sideChats?.length||chat.sideChat||chat.workView)))continue;
+    const pinned=!!metadata?.pinnedThreads?.some(item=>item.thread===chat.thread);
+    if(!await chatStore.write(scope,id,data,chat.updated||0,pinned))throw Error('历史缓存迁移未完成')
+  }
+  // Erase each source only while it still contains the data this migration read.
+  for(const [name,raw] of oldKeys)if(storage.getItem(name)===raw)storage.removeItem(name);
+  if(Array.isArray(old?.messages)&&storage.getItem(legacy)===legacyRaw)storage.removeItem(legacy);
+  if(agyRaw&&legacyAgyRecords(storage).length&&storage.getItem('antigravity:chats')===agyRaw){
+    storage.removeItem('antigravity:chats');storage.removeItem('antigravity:migrated')
+  }
+  if(metadata&&storage.getItem(key)===metadataRaw){
+    const {chats,modelCatalog,...light}=metadata;
+    storage.setItem(key,JSON.stringify({...light,chatStorage:2}));
+    if(modelCatalog?.models?.some(model=>typeof model?.id==='string')&&!storage.getItem(catalogPrefix+(modelCatalog.cwd||'')))
+      persistProjectCatalog({...modelCatalog,cwd:modelCatalog.cwd||''},scope)
+  }
+  for(const [id,draft] of drafts)if(storage.getItem(draftPrefix+id)===null)storage.setItem(draftPrefix+id,draft)
+}
+function protectCachedChats(){
+  const protectedIds=new Map();
+  for(const scope of storageScopes()){
+    const storage=scopedStorage(browserStorage('localStorage'),scope);
+    const ids=new Set(storage.keys().filter(name=>name.startsWith(draftPrefix)).map(name=>name.slice(draftPrefix.length)));
+    const active=readStoredObject(storage.getItem(key))?.active;if(active)ids.add(active);
+    protectedIds.set(scope,ids)
+  }
+  const ids=protectedIds.get(deviceScope);
+  if(db.active)ids.add(db.active);
+  if(visibleSideChat?.chat?.id)ids.add(visibleSideChat.chat.id);
+  return protectedIds
+}
+async function hydrateChat(chat){
+  if(!cacheStubs.has(chat))return;
+  if(cacheReads.has(chat))return cacheReads.get(chat);
+  const before={...chat},length=chat.messages.length;
+  const pending=chatStore.read(deviceScope,chat.id).then(record=>{
+    if(!record)return;
+    const fallback=before.messages.length?{messages:before.messages}:undefined;
+    const data=WorkbenchComponents.joinChat(record.index.value,record.body||fallback,record.local);
+    const drafts=chat.draft,files=chat.files;
+    const sameMessages=chat.messages===before.messages&&chat.messages.length===length;
+    for(const [field,value] of Object.entries(data)){
+      if(field==='draft'||field==='files'||field==='messages'||field==='migrationDraft')continue;
+      if(chat[field]===before[field])chat[field]=value
+    }
+    if(sameMessages)chat.messages=data.messages;
+    if(files===before.files)chat.files=data.files||[];
+    restoreChatDraft(chat);
+    chat.draft=drafts||(!savedDrafts.has(chat.id)?data.migrationDraft||'':'');
+    if(files!==before.files)chat.files=files;
+    if(!record.body&&!chat.messages.length&&(chat.thread||chat.agySession&&!chat.agySessionPrecreated))chat.historyMissing=true;
+    cacheStubs.delete(chat)
+  }).catch(()=>{}).finally(()=>cacheReads.delete(chat));
+  cacheReads.set(chat,pending);
+  return pending
+}
+async function initializeChatStorage(){
+  const initial=new Map(db.chats.map(chat=>[chat,{messages:chat.messages,length:chat.messages.length,pending:chat.pending}]));
   try{
-    const {chats,...metadata}=db;
-    for(const chat of chats){
-      persistDraft(chat);
-      const {draft,...details}=chat;
-      const raw=JSON.stringify(details),before=savedChats.get(chat.id);
-      if(raw===before)continue;
-      const name=chatPrefix+chat.id,latest=chatStorage.getItem(name);
-      let record=raw;
-      if(before&&latest&&before!==latest){
-        const previous=JSON.parse(before),merged=JSON.parse(latest);
-        for(const field of new Set([...Object.keys(previous),...Object.keys(details)])){
-          if(JSON.stringify(previous[field])===JSON.stringify(details[field]))continue;
-          if(Object.hasOwn(details,field))merged[field]=details[field];else delete merged[field]
-        }
-        record=JSON.stringify(merged)
-      }
-      chatStorage.setItem(name,record);savedChats.set(chat.id,raw)
-      const previousFiles=savedAttachmentLists.get(chat);
-      if(window.ReceiverDrafts?.writeAttachments&&previousFiles!==chat.files&&
-          (previousFiles===undefined||previousFiles.length||chat.files.length)){
+    const scopeStore=scopedStorage(browserStorage('localStorage'),deviceScope);
+    await migrateChatStorage(deviceScope,scopeStore).catch(()=>{});
+    const indexes=await chatStore.list(deviceScope);
+    const local=new Map(db.chats.map(chat=>[chat.id,chat]));
+    for(const row of indexes){
+      const existing=local.get(row.id);
+      const before=initial.get(existing);
+      if(existing&&(!before||existing.messages!==before.messages||existing.messages.length!==before.length||existing.pending!==before.pending))continue;
+      const chat=existing||{...newChat(),...row.value};
+      if(existing)for(const [field,value] of Object.entries(row.value))if(chat[field]==null||field==='title'&&chat.title==='新聊天')chat[field]=value;
+      if(!existing){restoreChatDraft(chat);db.chats.push(chat)}
+      cacheStubs.add(chat);accessedChats.set(chat,row.lastAccessedAt)
+    }
+    await Promise.all(db.chats.filter(chat=>chat.id===db.active||indexes.some(row=>row.id===chat.id&&row.hasLocalUnsent)).map(hydrateChat));
+    await Promise.all([...storageScopes()].filter(scope=>scope!==deviceScope).map(scope=>
+      migrateChatStorage(scope,scopedStorage(browserStorage('localStorage'),scope)).catch(()=>{})));
+  }catch{
+    storageAvailable=false;
+    for(const chat of legacyAgyRecords(chatStorage))if(!db.chats.some(existing=>existing.id===chat.id))db.chats.push(chat)
+  }
+  storageReady=true
+}
+function save(){
+  for(const chat of db.chats.flatMap(chat=>[chat,...(chat.sideChats||(chat.sideChat?[chat.sideChat]:[]))])){
+    try{persistDraft(chat)}catch{storageWarning('草稿暂时无法保存，请保留当前页面。')}
+    const previousFiles=savedAttachmentLists.get(chat);
+    if(window.ReceiverDrafts?.writeAttachments&&previousFiles!==chat.files){
+      try{
         const state=JSON.stringify({pending:chat.pending||null,files:chat.files});
         if(window.ReceiverDrafts.writeAttachments(nativeDraftId(chat.id),state))savedAttachmentLists.set(chat,chat.files)
+      }catch{/* IndexedDB still saves attachments. */}
+    }
+  }
+  if(!storageReady)return;
+  try{
+    const {chats,modelCatalog,...metadata}=db;
+    const old=readStoredObject(chatStorage.getItem(key));
+    if(!Array.isArray(old?.chats))writeChatStorage(key,JSON.stringify({...metadata,chatStorage:2}))
+  }catch{/* View metadata can be rebuilt without interrupting the composer. */}
+  if(saveQueued)return;
+  saveQueued=true;
+  saveTail=saveTail.then(async()=>{
+    saveQueued=false;
+    let wrote=false;
+    for(const chat of db.chats){
+      if(cacheStubs.has(chat))continue;
+      const parts=WorkbenchComponents.splitChat(chat,true),cache=JSON.stringify(parts.cache);
+      const lastAccessedAt=accessedChats.get(chat)||chat.updated||0,pinned=!!db.pinnedThreads?.some(item=>item.thread===chat.thread);
+      const fingerprint=JSON.stringify([parts.index,parts.local,parts.protectedChat,lastAccessedAt,pinned]);
+      const previous=cacheSaves.get(chat);
+      if(previous?.fingerprint===fingerprint&&previous.cache===cache)continue;
+      try{
+        if(!storageAvailable){
+          if(parts.local){const {draft,...details}=chat;writeChatStorage(chatPrefix+chat.id,JSON.stringify(details))}
+          cacheSaves.set(chat,{fingerprint,cache});continue
+        }
+        const saved=await chatStore.write(deviceScope,chat.id,parts,lastAccessedAt,pinned,previous?.cache!==cache);
+        if(saved){cacheSaves.set(chat,{fingerprint,cache});wrote=true}
+        else cacheSaves.set(chat,{fingerprint,cache:previous?.cache})
+      }catch{
+        if(parts.protectedChat)storageWarning('未发送的消息或附件暂时无法保存，请保留当前页面。')
       }
     }
-    chatStorage.setItem(key,JSON.stringify({...metadata,chatStorage:1}))
-  }catch{storageFull()}
+    if(wrote)await chatStore.evict(protectCachedChats()).catch(()=>{})
+  }).catch(()=>{})
 }
 const separator=$('side-resize');
 function setSidebarWidth(value){
@@ -542,6 +734,18 @@ function localWaitLabel(chat){
     return null
   }
   return chat?.activeTurn?chat.externalWait:null
+}
+const turnSyncClock=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+function markTurnSync(chat,state){
+  chat.connectionSync=state;
+  if(state==='synced')chat.lastSyncAt=Date.now()
+}
+function turnStatusText(chat,detail=''){
+  const wait=localWaitLabel(chat);
+  const label=!navigator.onLine||chat.connectionSync==='offline'?'离线待恢复':
+    wait==='等待审批'?'等待审批':wait||((chat.connectionSync==='catchup'||chat.pending&&!chat.turn)?'正在补齐事件':'主机运行中');
+  const time=chat.lastSyncAt?'最后同步 '+turnSyncClock.format(chat.lastSyncAt):'等待首次同步';
+  return [label,label==='主机运行中'&&detail,time].filter(Boolean).join(' · ')
 }
 function sessionStatus(local,item){
   const activity=sessionActivityLabel(local,item);
@@ -783,7 +987,12 @@ function retryVisibleHistory(){
 }
 window.addEventListener('online',retryVisibleHistory);
 document.addEventListener('visibilitychange',retryVisibleHistory);
+let cachedOpenSequence=0;
 async function openCachedChat(c,restore=false){
+  const request=++cachedOpenSequence,revision=selectionRevision;
+  accessedChats.set(c,Date.now());
+  if(cacheStubs.has(c))await hydrateChat(c);
+  if(request!==cachedOpenSequence||revision!==selectionRevision)return;
   resumeAgyActivity(c);
   select(c,restore);
   if(await retryChatHistory(c)&&current()===c&&chatViewVisible($('scroller')))markSessionViewed(c)
@@ -797,9 +1006,11 @@ async function refreshAgyHistory(c,quiet=false){
   if(visibleSideChat?.chat===c)visibleSideChat.sync();
   try{
     const result=await agyRequest('history',{session:c.agySession});
+    markTurnSync(c,'synced');
     let advance=false;
     if(!c.pending&&c.messages===rows){
-      if(result.messages.length)c.messages=mergeAgyHistory(c.messages,result.messages);
+      if(result.messages.length)c.messages=mergeAgyHistory(c.messages,result.messages.map(row=>
+        row.role==='user'&&row.images?.some(isLargeInlineImage)?{...row,hostImageCache:true}:row));
       if(result.running===true)runningAgyHistory.add(c);
       else{
         runningAgyHistory.delete(c);
@@ -821,6 +1032,7 @@ async function refreshAgyHistory(c,quiet=false){
   }
 }
 function applyHostTurn(c,data){
+  markTurnSync(c,'synced');
   if(Object.hasOwn(data,'usage'))c.usage=data.usage;
   if(Object.hasOwn(data,'goal'))c.goal=data.goal;
   if(Object.hasOwn(data,'threadServiceTier'))c.threadServiceTier=data.threadServiceTier;
@@ -1016,6 +1228,7 @@ async function followExternalTurn(c,revision,notify=false){
         save();renderGoal(c);modelLabel(c);messages(false);retry=0;
         if(c.pending)void poll(c)
       }catch{
+        if(active()){markTurnSync(c,'offline');messages(false)}
         if(!retry&&active()&&!recoveryPending)void recoverWorkbenchConnection();
         retry=Math.min((retry||1200)*2,15000)
       }
@@ -1033,16 +1246,26 @@ new ResizeObserver(([entry])=>{
 }).observe($('prompt'));
 document.fonts?.addEventListener('loadingdone',fitPrompt);
 function resize(){fitPrompt();updateSendControls()}
-function updateSendControls(){const box=$('prompt'),send=$('send'),c=current(),agy=isAntigravity(c),running=agy?agyRunning(c):!!(c.pending||c.activeTurn),turn=c.pending?c.turn:c.activeTurn;
+function composerAction(chat,hasInput,externalTurn=chat.activeTurn){
+  const agy=isAntigravity(chat),turn=chat.pending?chat.turn:externalTurn;
+  const running=agy?agyRunning(chat):!!(chat.pending||turn);
+  const ready=!!turn&&chat.stopping!==turn&&(!agy||!!chat.pending);
+  if(!running)return {running,label:'发送消息',enabled:hasInput};
+  if(!hasInput)return {running,stop:true,label:'停止当前任务',enabled:ready};
+  if(agy)return {running,queue:true,label:'排队发送',enabled:true};
+  return {running,label:'插话',enabled:ready}
+}
+function updateSendControls(){const box=$('prompt'),send=$('send'),c=current();
+  const action=composerAction(c,!!(box.value.trim()||c.files.length));
+  const {running,stop,queue}=action;
   updatePermissionLabel(c);
   const savingGoal=savingGoals.has(c);
   $('plan-mode').disabled=running||savingGoal;
   for(const control of [$('attach-menu'),$('model-picker'),$('sandbox-label').parentElement])control.disabled=savingGoal;
-  const hasInput=!!(box.value.trim()||c.files.length),stop=running&&!hasInput,queue=agy&&running&&hasInput;
   send.disabled=c.historyMissing||savingGoal||!$('receiver-setup').hidden||
-    (running&&!queue&&(!turn||c.stopping===turn))||(!stop&&(!hasInput||readingFiles.has(c)||!!c.steering));
-  send.title=c.historyMissing?'读取聊天记录后可发送':stop?'停止当前任务':queue?'当前轮结束后发送下一条消息':$('receiver-setup').hidden?'发送消息':'请先完成设备授权';
-  send.setAttribute('aria-label',queue?'排队发送':send.title);
+    !action.enabled||(!stop&&(readingFiles.has(c)||!!c.steering));
+  send.title=c.historyMissing?'读取聊天记录后可发送':queue?'当前轮结束后发送下一条消息':!$('receiver-setup').hidden?'请先完成设备授权':action.label;
+  send.setAttribute('aria-label',action.label);
   renderAgyQueue(c,$('agy-queue'),box);
   send.classList.toggle('is-stop',stop);
   send.type=stop?'button':'submit';window.updateVoiceControl?.()}
@@ -1431,6 +1654,49 @@ function relativeChangeLabel(path,cwd){
   const inside=windows?name.toLowerCase().startsWith(prefix.toLowerCase()):name.startsWith(prefix);
   return inside?name.slice(prefix.length):path
 }
+function turnFileLists(rows,activeTurn){
+  const turns=new Map(),lists=new Map();
+  for(const row of rows){
+    const key=row.turn||row;
+    if(row.role==='user'||(activeTurn&&key===activeTurn))continue;
+    if(!turns.has(key))turns.set(key,{paths:new Set()});
+    const group=turns.get(key);
+    for(const path of row.changedFiles||[])group.paths.add(path);
+    for(const item of row.items||[])for(const change of item.changes||[])group.paths.add(change.path);
+    if(row.role==='assistant'||row.role==='status')group.last=row;
+  }
+  for(const {paths,last} of turns.values())if(paths.size&&last)lists.set(last,[...paths]);
+  return lists
+}
+function changedFilesCard(paths,cwd,owner){
+  if(!paths?.length)return;
+  const groups=new Map(),seen=new Set(),windows=isWindowsRoot(cwd||'');
+  for(const path of paths){
+    if(typeof path!=='string'||!path.trim())continue;
+    const normalized=cwd?resolveChatFile(path,cwd):path;
+    const key=windows?normalized.toLowerCase():normalized;
+    if(seen.has(key))continue;seen.add(key);
+    const label=relativeChangeLabel(normalized,cwd),slash=label.lastIndexOf('/');
+    const dir=label.slice(0,slash+1)||'项目根目录';
+    if(!groups.has(dir))groups.set(dir,[]);
+    groups.get(dir).push({path,name:label.slice(slash+1)});
+  }
+  if(!seen.size)return;
+  const card=element('details','changed-files-card');
+  card.append(element('summary','','改动文件 · '+seen.size));
+  for(const [dir,files] of groups){
+    const group=element('div','changed-files-group');
+    group.append(element('small','quiet',dir));
+    for(const {path,name} of files){
+      const button=row(name,'file-text',()=>{
+        if(!openFileAtPath(owner,cwd,path))toast('无法在当前项目中预览此文件')
+      });
+      button.title=path;group.append(button)
+    }
+    card.append(group)
+  }
+  return card
+}
 function recordTitle(record){
   if(record.type!=='fileChange')return record.title||record.type;
   const changes=record.changes||[];
@@ -1483,6 +1749,11 @@ function workspaceSessionRecord(chat){
 function openWorkspaceSessionTab(targetChat){
   const owner=current();
   if(targetChat===owner||targetChat.archived)return;
+  accessedChats.set(targetChat,Date.now());
+  if(cacheStubs.has(targetChat)){
+    void hydrateChat(targetChat).then(()=>{if(current()===owner&&!cacheStubs.has(targetChat))openWorkspaceSessionTab(targetChat)});
+    return
+  }
   if(targetChat.thread)targetChat.shared=true;
   resumeAgyActivity(targetChat);
   const view=owner.workView??={ids:[],active:null},id=splitSessionPrefix+targetChat.id;
@@ -1527,6 +1798,7 @@ function mountWorkspaceSession(container,owner,chat){
   mountSideChat(container,owner,chat,true)
 }
 function mountSideChat(container,owner,chat,workspace=false){
+  chat.files??=[];
   const transcript=element('div','side-chat-history'),status=element('p','quiet');
   const form=document.createElement('form'),field=document.createElement('textarea'),send=element('button','','发送');
   const queueBar=element('div','agy-queue split-agy-queue');
@@ -1631,6 +1903,7 @@ function mountSideChat(container,owner,chat,workspace=false){
     }
     if(!ordered?.length&&chat.pending)appendRow({role:'assistant',turn:chat.turn,text:chat.preview,items:chat.items});
     const endings=endedActivityTurns(chat);
+    const turnFiles=turnFileLists(rows,chat.pending?chat.turn:externalTurn);
     empty.hidden=rows.length>0;transcript.hidden=!empty.hidden;
     const stored=new Set(chat.messages);
     for(const row of ordered||[])stored.delete(row);
@@ -1642,7 +1915,7 @@ function mountSideChat(container,owner,chat,workspace=false){
       const display=role==='user'?userDisplay(row):null;
       let entry=entries[index];
       if(entry?.key!==key){
-        for(const obsolete of entries.splice(index)){obsolete.message.remove();obsolete.actions?.remove()}
+        for(const obsolete of entries.splice(index)){obsolete.message.remove();obsolete.actions?.remove();obsolete.filesCard?.remove()}
         entry={key,message:element('div',role==='user'?'side-question':'answer'),wrapped:new Set()};
         entries.push(entry);transcript.append(entry.message)
       }
@@ -1654,6 +1927,13 @@ function mountSideChat(container,owner,chat,workspace=false){
           entry.activitySnapshot=snapshot
         }
         continue
+      }
+      const fileKey=JSON.stringify(turnFiles.get(row));
+      if(fileKey!==entry.fileKey){
+        entry.filesCard?.remove();
+        entry.filesCard=changedFilesCard(turnFiles.get(row),chat.cwd,owner);
+        if(entry.filesCard)entry.message.after(entry.filesCard);
+        entry.fileKey=fileKey
       }
       if(role==='status'){
         entry.message.className='quiet';
@@ -1673,6 +1953,7 @@ function mountSideChat(container,owner,chat,workspace=false){
           entry.message.replaceChildren();
           if(display.text)entry.message.append(userMessageText(display.text,chat,owner));
           appendUserImages(entry.message,images,display.imagePaths,chat,owner)
+          if(row.cachedImagesOmitted)entry.message.append(element('small','quiet','图片将在同步主机记录后显示'))
         }else{
           entry.message.dataset.turn=row.turn||'';
           renderLiveAnswer(entry.message,text,entry.wrapped,streaming)
@@ -1682,10 +1963,10 @@ function mountSideChat(container,owner,chat,workspace=false){
       if(canCopy(row)&&!entry.actions){
         entry.actions=element('div',role==='user'?'actions user-actions':'actions');
         entry.actions.append(copyButton(role==='user'?'复制消息':'复制回复',()=>entry.text));
-        entry.message.after(entry.actions)
+        (entry.filesCard||entry.message).after(entry.actions)
       }else if(!canCopy(row)&&entry.actions){entry.actions.remove();entry.actions=null}
     }
-    for(const obsolete of entries.splice(rows.length)){obsolete.message.remove();obsolete.actions?.remove()}
+    for(const obsolete of entries.splice(rows.length)){obsolete.message.remove();obsolete.actions?.remove();obsolete.filesCard?.remove()}
     if(atEnd)transcript.scrollTop=transcript.scrollHeight;
     if(field.value!==chat.draft){field.value=chat.draft;fitEditor(field)}
     if(renderedFiles!==chat.files||renderedProgress!==uploadProgress.get(chat)){
@@ -1701,15 +1982,14 @@ function mountSideChat(container,owner,chat,workspace=false){
     if(workspace)retry.hidden=!historyError;
     status.textContent=chat.error||(workspace&&chat.historyMissing&&!chat.pending?
       (historyError?'读取失败：'+historyError:'正在读取聊天记录…'):
-      openingSideThreads.has(chat)?'正在关联主聊天…':chat.pending?chat.phase:workspace?sessionActivityLabel(chat):'');
-    const agy=workspace&&isAntigravity(chat);
-    const turn=chat.pending?chat.turn:externalTurn,running=agy?agyRunning(chat):!!(chat.pending||turn);
-    const hasInput=!!(field.value.trim()||chat.files?.length),stop=running&&!hasInput,queue=agy&&running&&hasInput;
-    send.setAttribute('aria-label',stop?'停止':queue?'排队发送':'发送');send.title=queue?'当前轮结束后发送下一条消息':send.getAttribute('aria-label');
+      openingSideThreads.has(chat)?'正在关联主聊天…':chat.pending||externalTurn||runningAgyHistory.has(chat)?
+        turnStatusText(chat,chat.pending?chat.phase:''):workspace?sessionActivityLabel(chat):'');
+    const action=composerAction(chat,!!(field.value.trim()||chat.files?.length),externalTurn);
+    const {stop,queue}=action;
+    send.setAttribute('aria-label',action.running?action.label:'发送');send.title=queue?'当前轮结束后发送下一条消息':action.label;
     send.replaceChildren(stop?element('span','side-chat-stop'):icon('arrow-up'));
-    send.disabled=(workspace&&(chat.archived||chat.historyMissing&&(agy||!chat.pending)||savingGoals.has(chat)||!$('receiver-setup').hidden))||
-      openingSideThreads.has(chat)||(running&&!queue&&(!turn||chat.stopping===turn))||
-      (!stop&&(!hasInput||readingFiles.has(chat)||!!chat.steering));
+    send.disabled=(workspace&&(chat.archived||chat.historyMissing&&(isAntigravity(chat)||!chat.pending)||savingGoals.has(chat)||!$('receiver-setup').hidden))||
+      openingSideThreads.has(chat)||!action.enabled||(!stop&&(readingFiles.has(chat)||!!chat.steering));
     if(workspace)renderAgyQueue(chat,queueBar,field);
     if(revealSubmission){
       const question=entries[rows.findIndex(row=>row.submissionId===revealSubmission)]?.message;
@@ -1741,6 +2021,7 @@ function mountSideChat(container,owner,chat,workspace=false){
         threadApi({thread,shared:true},signal)
       ]);
       if(!form.isConnected||chat.thread!==thread||owner.thread!==sourceThread||chat.pending||chat.parent!==parent||chat.updated!==updated)return;
+      markTurnSync(chat,'synced');
       if(workspace){
         if(revision===streamRevision)externalTurn=branch.activeTurn||null;
         const recent=withKnownSteps(chat,branch.messages);
@@ -1809,6 +2090,7 @@ function mountSideChat(container,owner,chat,workspace=false){
       }
       sync()
     }catch(error){
+      if(form.isConnected&&externalTurn){markTurnSync(chat,'offline');sync()}
       if(workspace&&form.isConnected&&chat.historyMissing){historyLoadErrors.set(chat,error.message);sync()}
     }
     finally{readingHistory=false;if(refreshAgain){refreshAgain=false;void refreshHistory()}}
@@ -1900,11 +2182,15 @@ function mountSideChat(container,owner,chat,workspace=false){
       toast('侧边聊天中无法使用 /side。请先返回主聊天');
       return
     }
-    const files=chat.files||[];
+    const originalFiles=chat.files;
+    let files=originalFiles;
     if(new TextEncoder().encode(promptWithFiles(draft,files)).length>16000){toast('单条消息最多 16 KB');return}
+    if(workspace&&chat.goalMode){submitGoal(chat,draft,permission);return}
+    if(draftImagesNeedFit(files)){
+      files=await fitComposerImages(chat,originalFiles);
+      if(!files||readingFiles.has(chat)||chat.pending||externalTurn||chat.goalMode)return
+    }
     if(workspace){
-      if(chat.goalMode){submitGoal(chat,draft,permission);return}
-      if(draftImageBytes(files)>maxImageBytes){offerImageCopies(chat);return}
       const submittedDraft=chat.draft;
       let native;
       try{native=await nativePermissions()}catch(error){toast(error.message);return}
@@ -1920,7 +2206,7 @@ function mountSideChat(container,owner,chat,workspace=false){
     let submittedId:string|undefined;
     try{
       if(!chat.thread&&!await prepareThread())return;
-      if(chat.draft.trim()!==draft||(chat.files&&chat.files!==files))return;
+      if(chat.draft.trim()!==draft||chat.files!==files||readingFiles.has(chat)||chat.pending||externalTurn||chat.archived)return;
       chat.error=null;
       const id=crypto.randomUUID();chat.pending=id;chat.preview='';chat.phase='正在发送…';
       chat.outbox={id,draft,files,options:{expectedThread:chat.thread||null,parent:chat.parent,cwd:chat.cwd||null,projectId:chat.projectId||null,
@@ -1928,7 +2214,7 @@ function mountSideChat(container,owner,chat,workspace=false){
       chat.messages.push({role:'user',text:submittedMessageText(draft,files),
         images:files.filter(file=>file.url).map(file=>file.url),...imageOriginals(files),submissionId:id});
       submittedId=id;
-      chat.files=chat.files?.filter(file=>!files.includes(file))||[];
+      chat.files=[];
       if(chat.draft.trim()===draft){chat.draft='';field.value=''}
       save();void poll(chat,true)
     }catch(error){chat.error=error.message;save()}
@@ -2020,6 +2306,7 @@ function openRecord(item){
   if(creatingSideChat)document.querySelector('.side-chat textarea')?.focus()
 }
 function renderFileDiff(file,summary,change){
+  if(change.diffTruncated)file.append(element('p','quiet','本地仅缓存了部分差异，重新同步会话后可查看完整内容。'));
   if(!change.diff)return;
   const pre=element('pre','file-diff'),kind=change.kind?.type;
   const lines=change.diff.split('\n');
@@ -2533,6 +2820,59 @@ function openFileAtPath(owner,root,path,line=null){
 function openUploadedFile(chat,owner,path,root=chat.cwd){
   if(!openFileAtPath(owner,root,path))toast('无法在当前项目中打开此附件')
 }
+const markdownFile=/\.(?:md|markdown)$/i;
+let markdownReader;
+function readMarkdownFile(request,line=null,openOther=null){
+  if(markdownReader?.open){markdownReader.close();markdownReader.remove()}
+  const dialog=element('dialog','markdown-reader');
+  markdownReader=dialog;
+  const controller=new AbortController();
+  dialog.addEventListener('close',()=>{controller.abort();dialog.remove();if(markdownReader===dialog)markdownReader=null},{once:true});
+  const header=element('header','markdown-reader-head'),title=element('h2','',request.path.split(/[\\/]/).pop());
+  const close=btn('关闭阅读','x',()=>dialog.close(),'icon'),toggle=element('button','markdown-reader-toggle','查看 Markdown 源码');
+  toggle.type='button';toggle.disabled=true;
+  title.id='markdown-reader-title';dialog.setAttribute('aria-labelledby',title.id);
+  const content=element('div','markdown-reader-content'),status=element('p','quiet','正在读取文件…');
+  status.setAttribute('role','status');content.append(status);
+  header.append(close,title,toggle);dialog.append(header,content);document.body.append(dialog);dialog.showModal();
+  void (async()=>{
+    try{
+      const response=await deviceFetch('/api/project-file-snapshot',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(request),signal:controller.signal});
+      const data=await response.json();
+      if(!response.ok||typeof data.text!=='string')throw Error(data.error||'无法读取 Markdown 文件');
+      if(!dialog.open)return;
+      const preview=element('article','answer project-markdown'),pre=element('pre','snapshot-code',data.text);
+      renderAnswer(preview,data.text);
+      preview.onclick=event=>{
+        const link=event.target.closest('a'),target=chatFileTarget(link?.getAttribute('href'));
+        if(!target)return;
+        event.preventDefault();
+        let filename;
+        try{filename=decodeURIComponent(target.filename)}catch{return}
+        const directory=request.path.replace(/[\\/][^\\/]+$/,'');
+        const path=resolveChatFile(filename,directory);
+        if(!projectRootFor(path,[request.root])){toast('文件不在当前项目中');return}
+        if(markdownFile.test(path))readMarkdownFile({...request,path},Number(target.line)||null,openOther);
+        else if(openOther){dialog.close();openOther(path,Number(target.line)||null)}
+      };
+      function showSource(source){
+        preview.hidden=source;pre.hidden=!source;
+        toggle.textContent=source?'查看 Markdown 预览':'查看 Markdown 源码';
+        content.scrollTop=0
+      }
+      if(line){
+        const lines=data.text.split(/\r?\n/);
+        if(lines[line-1]!==undefined)pre.replaceChildren(
+          line>1?lines.slice(0,line-1).join('\n')+'\n':'',element('mark','',lines[line-1]||' '),
+          line<lines.length?'\n'+lines.slice(line).join('\n'):'')
+      }
+      toggle.disabled=false;toggle.onclick=()=>showSource(pre.hidden);
+      content.replaceChildren(preview,pre);showSource(!!line);
+      pre.querySelector('mark')?.scrollIntoView({block:'nearest'})
+    }catch(error){if(dialog.open)status.textContent=error.message}
+  })()
+}
 function handleAnswerLink(event,chat,owner){
   const link=event.target.closest('.answer a,.live-answer a');
   const thumbnail=link?.querySelector('.reply-project-image');
@@ -2556,6 +2896,14 @@ function handleAnswerLink(event,chat,owner){
   let path;
   const turn=link.closest('.answer,.live-answer').dataset.turn;
   try{path=resolveChatFile(decodeURIComponent(filename),chat.cwd)}catch{toast('文件路径编码无效');return}
+  if(chat.cwd&&markdownFile.test(path)){
+    const root=projectRootFor(chat.cwd,(db.hostProjects||[]).flatMap(project=>project.roots))||chat.cwd;
+    if(projectRootFor(path,[root])){
+      readMarkdownFile({root,path,thread:chat.thread,workspace:chat.cwd,workingTree:true},Number(line)||null,
+        (path,line)=>openFileAtPath(owner,chat.cwd,path,line));
+      return
+    }
+  }
   if(!line && /\.(?:apk|zip|tgz|gz|7z|rar|pdf|docx?|xlsx?|pptx?|bin)$/i.test(path) && projectRootFor(path,[chat.cwd].filter(Boolean))){
     const body=modal(path.split('/').pop());
     const root=projectRootFor(chat.cwd,(db.hostProjects||[]).flatMap(project=>project.roots))||chat.cwd;
@@ -2804,7 +3152,9 @@ function userBubble(m){
       original.append(element('summary','','查看原始记录'),element('pre','',m.text));bubble.append(original)
     }
   }
-  appendUserImages(bubble,m.images,imagePaths);group.append(bubble);
+  appendUserImages(bubble,m.images,imagePaths);
+  if(m.cachedImagesOmitted)bubble.append(element('small','quiet','图片将在同步主机记录后显示'));
+  group.append(bubble);
   if(m.text){const actions=element('div','actions user-actions');actions.append(copyButton('复制消息',()=>m.text));if(devicePath&&current().cwd&&sessionRef(current()).sessionId)actions.append(delegateButton(current(),m.text));group.append(actions)}
   return group
 }
@@ -3018,11 +3368,17 @@ function messages(jump=true){renderWorkbench();const c=current();if(readingReply
     root.toggleAttribute('data-pending',!!c.pending);
     historyRender={userKey,endingKey,ended,rows,previewText,previewId:preview?.id,chat:c,thread:c.thread,messages:c.messages,length:c.messages.length,pending:c.pending,activeTurn:c.activeTurn,error:c.error};
     const added=document.createDocumentFragment();
+    const turnFiles=turnFileLists(rows,c.pending?c.turn:c.activeTurn);
     const finalReply=finished.has(null)?rows.findLast(row=>row.role==='assistant'):null;
     for(const m of rows.slice(retained)){if(m.role==='user'){added.append(userBubble(m));continue}
       if(m.role==='activity'){added.append(activity(m.items,ended.get(m.turn),m.turn));continue}
       if(m.role==='steps'||m.role==='plan'){added.append(planCard(m));continue}
-      if(m.role==='status'){added.append(element('p','quiet',turnStatusLabel(m)));continue}
+      if(m.role==='status'){
+        const status=element('div');
+        status.append(element('p','quiet',turnStatusLabel(m)));
+        const files=changedFilesCard(turnFiles.get(m),c.cwd,c);if(files)status.append(files);
+        added.append(status);continue
+      }
       const outer=element('article','msg'),key=m.id?'assistant-'+m.id:null,last=(key||m===finalReply)?finished.get(key):null;
       const reuse=last&&m.text?.startsWith(last.text),body=reuse?last.node:element('div','answer');
       if(m.items?.length)outer.append(activity(m.items,ended.get(m.turn),m.turn));
@@ -3034,7 +3390,9 @@ function messages(jump=true){renderWorkbench();const c=current();if(readingReply
       body.dataset.turn=m.turn||'';
       const time=turnTimeLabel(m.turnDurationMs);
       if(time&&!m.interrupted)outer.append(element('p','turn-time',time));
-      outer.append(body);if(m.interrupted)outer.append(element('p','quiet',turnTimeLabel(m.turnDurationMs,true)));const actions=element('div','actions');actions.append(copyButton('复制回复',()=>m.text));if(m.text)actions.append(readReplyButton(m,body));
+      outer.append(body);
+      const files=changedFilesCard(turnFiles.get(m),c.cwd,c);if(files)outer.append(files);
+      if(m.interrupted)outer.append(element('p','quiet',turnTimeLabel(m.turnDurationMs,true)));const actions=element('div','actions');actions.append(copyButton('复制回复',()=>m.text));if(m.text)actions.append(readReplyButton(m,body));
       if(devicePath&&c.cwd&&sessionRef(c).sessionId&&m.text)actions.append(delegateButton(c,m.text));
       if(c.thread&&m.turn)actions.append(btn('从此轮回复创建分支','square-pen',()=>forkChat(c,m.turn),'icon reply-fork'));
       outer.append(actions);added.append(outer)}
@@ -3053,14 +3411,14 @@ function messages(jump=true){renderWorkbench();const c=current();if(readingReply
   }
   const externalStatus=$('external-turn-status');
   if(externalStatus){
-    const text=c.externalWait?c.externalWait+'，可在发起任务的窗口处理，或在此停止任务。':'正在跟随主机上的任务…';
+    const text=turnStatusText(c);
     if(externalStatus.textContent!==text)externalStatus.textContent=text
   }
   if(c.pending){
     if(!liveRender){
       const tools=element('div'),article=element('article','msg'),answer=element('div','live-answer');
       const waiting=element('p','waiting'),note=element('span','note');
-      article.append(answer);waiting.append(element('span','dot'),note);root.append(tools,article,waiting);
+      waiting.setAttribute('role','status');article.append(answer);waiting.append(element('span','dot'),note);root.append(tools,article,waiting);
       liveRender={tools,article,answer,note,wrapped:new Set()}
     }
     const live=liveRender,items=JSON.stringify(c.items||[]);
@@ -3078,10 +3436,11 @@ function messages(jump=true){renderWorkbench();const c=current();if(readingReply
     live.answer.dataset.turn=c.turn||'';
     if(live.text!==c.preview){renderLiveAnswer(live.answer,c.preview,live.wrapped);live.text=c.preview}
     }
-    live.note.textContent=c.phase||'正在思考…'
+    const status=turnStatusText(c,c.phase);
+    if(live.note.textContent!==status)live.note.textContent=status
   }
   $('notice').textContent=!c.messages.length&&c.error?c.error:
-    !c.pending&&runningAgyHistory.has(c)?'Antigravity 正在主机上处理此会话。':'';
+    !c.pending&&runningAgyHistory.has(c)?turnStatusText(c):'';
   if(jump||bottom)pane.scrollTop=pane.scrollHeight;updateJumpButton();updateSendControls();renderChatTitle(c)
 }
 const browserHistory=window.history;
@@ -3172,8 +3531,7 @@ function select(c,restore=false){
   }
   if(!document.hidden)delete c.unreadReply;
   if(c.cwd&&agyAvailable===true)void discoverAgyChats(c.cwd);
-  const catalog=projectCatalog(c.cwd||'');
-  if(catalog)db.modelCatalog=catalog;
+  projectCatalog(c.cwd||'');
   save();$('layout').classList.remove('drawer');closeDialog();renderSidebarHistory();showHistoryLoad(c);composer();messages();
   if(previous!==c||firstRender){
     let cursor=draftSelections.get(c);
@@ -3672,8 +4030,17 @@ function mountProjectFiles(detail,chat){
       content.replaceChildren(tree,reader);reader.hidden=true;
       let readId=0;
       async function openFile(relative,trigger,line=null){
+        if(markdownFile.test(relative)){
+          readMarkdownFile({root,path:projectEntryPath(root,relative),thread:chat.thread,workspace:cwd,workingTree:true},line,
+            (path,line)=>{
+              const relativePath=relativeChangeLabel(path,root);
+              if(relativePath!==path)void openFile(relativePath,trigger,line)
+            });
+          return
+        }
         const id=++readId;tree.hidden=true;reader.hidden=false;reader.replaceChildren();
         chat.projectFile={cwd,path:base?relative.slice(base.length+1):relative,line};save();
+        const selectionSaved=saveTail;
         const back=row('返回文件列表','folder-open',()=>{
           ++readId;delete chat.projectFile;save();reader.hidden=true;tree.hidden=false;(trigger||refresh).focus()
         });
@@ -3685,6 +4052,7 @@ function mountProjectFiles(detail,chat){
           const response=await deviceFetch('/api/project-file-snapshot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request)});
           const data=await response.json();
           if(!response.ok)throw Error(data.error||'无法读取文件');
+          await selectionSaved;
           if(!active()||run!==generation||id!==readId)return;
           const actions=projectFileActions(request,data);
           if(typeof data.text!=='string'){
@@ -3693,30 +4061,6 @@ function mountProjectFiles(detail,chat){
             result.append(actions);return
           }
           const pre=element('pre','snapshot-code',data.text);result.replaceChildren(pre);
-          if(/\.(?:md|markdown)$/i.test(relative)){
-            const preview=element('article','markdown project-markdown');
-            renderAnswer(preview,data.text);
-            for(const link of preview.querySelectorAll('a')){
-              const target=chatFileTarget(link.getAttribute('href'));
-              if(!target)continue;
-              link.onclick=event=>{
-                event.preventDefault();event.stopPropagation();
-                let file;
-                try{file=decodeURIComponent(target.filename)}catch{return}
-                const directory=projectEntryPath(root,relative).replace(/[\\/][^\\/]+$/,'');
-                const absolute=resolveChatFile(file,directory),prefix=trim(cwd).replace(/\/+$/,'')+'/';
-                if(!absolute.startsWith(prefix)){toast('文件不在当前项目目录中');return}
-                void openFile((base?base+'/':'')+absolute.slice(prefix.length),null,Number(target.line)||null)
-              }
-            }
-            const toggle=element('button','modal-row');toggle.type='button';
-            function showSource(source){
-              preview.hidden=source;pre.hidden=!source;
-              toggle.textContent=source?'查看 Markdown 预览':'查看 Markdown 源码'
-            }
-            toggle.onclick=()=>showSource(pre.hidden);
-            result.replaceChildren(toggle,preview,pre);showSource(!!line)
-          }
           if(line){
             const lines=data.text.split(/\r?\n/);
             if(line<=lines.length&&line>=1){
@@ -4096,6 +4440,20 @@ function activeThreadView(){
 }
 let hostActivity=[],agyHostActivity=[],activityRowsKey,activityNotice='',activityRequest;
 const completedAgyActivity=new Set();
+const activityPushes=new Map();
+const latestSessionPush=new Map();
+function activityMatchesStatus(item,update){
+  if(update.agent==='codex')return !!update.sessionId&&item.thread===update.sessionId;
+  return (!!update.sessionId&&item.session===update.sessionId)|| (!!update.jobId&&item.id===update.jobId)
+}
+function mergeActivitySnapshot(snapshot,current,agent){
+  for(const update of activityPushes.values()){
+    if(update.agent!==agent)continue;
+    snapshot=snapshot.filter(item=>!activityMatchesStatus(item,update));
+    snapshot.push(...current.filter(item=>activityMatchesStatus(item,update)))
+  }
+  return snapshot
+}
 function hostWaitLabel(flags){
   if(flags?.includes('waitingOnApproval'))return '等待审批';
   if(flags?.includes('waitingOnUserInput'))return '等待回复';
@@ -4124,12 +4482,17 @@ function openActivityChat(item){
 }
 function sessionActivityLabel(chat,item){
   const thread=chat?.thread||item?.thread;
-  const remote=isAntigravity(chat)?agyActivityFor(chat)||item:
-    (thread&&hostActivity.find(entry=>entry.thread===thread))||item;
-  const wait=localWaitLabel(chat)||(remote?.waitingOnApproval?'等待审批':hostWaitLabel(remote?.flags||remote?.activeFlags));
+  const agy=isAntigravity(chat||item);
+  const sessionKey=agy?'antigravity:'+(chat?.agySession||item?.session||chat?.pending||item?.id):'codex:'+thread;
+  const lastPush=latestSessionPush.get(sessionKey);
+  const ended=['completed','failed','cancelled'].includes(lastPush?.status);
+  const pendingEnded=ended&&chat?.pending&&chat.pending===lastPush.jobId;
+  const remote=(agy?(chat&&agyActivityFor(chat)):(thread&&hostActivity.find(entry=>entry.thread===thread)))||
+    (ended?null:item);
+  const wait=(!pendingEnded&&localWaitLabel(chat))||(remote?.waitingOnApproval?'等待审批':hostWaitLabel(remote?.flags||remote?.activeFlags));
   if(wait)return wait==='等待回复'?'需要用户输入':wait;
-  if(chat?.pending||chat?.activeTurn||(chat&&runningAgyHistory.has(chat))||remote?.running||remote?.active===true)return '进行中';
-  if(remote?.unread||(chat?.readState??item?.readState)?.firstUnread||chat?.unreadReply)return '未读';
+  if((chat?.pending&&!pendingEnded)||chat?.activeTurn||(chat&&runningAgyHistory.has(chat))||remote?.running||remote?.active===true)return '进行中';
+  if(remote?.unread||(chat?.readState??item?.readState)?.firstUnread||(chat?chat.unreadReply:item?.unreadReply))return '未读';
   return ''
 }
 const sessionAgentNames=new Map([['codex','Codex'],['antigravity','Antigravity']]);
@@ -4153,27 +4516,41 @@ function sessionAgentBadge(chat){
 function activityEntries(switcher=false){
   const entries=new Map(),selected=current(),split=visibleSideChat;
   const visibleSplit=!mobile.matches&&split?.form.getClientRects().length?split.chat:null;
+  const waiting=new Map(),waitingDispatchTargets=[];
+  for(const r of dispatches.values()){
+    if(!dispatchWait(r)||r.cancelRequested)continue;
+    const review=r.status==='waiting_approval',ref=review&&!r.returnJobId?r.to:r.from;
+    waitingDispatchTargets.push({agent:ref?.agent,sessionId:ref?.sessionId,jobId:review&&!r.returnJobId?r.targetJobId:null});
+    waiting.set('dispatch:'+r.id,{title:r.objective,chat:dispatchChatItem(ref),label:dispatchLabels[r.status],open:()=>{
+      const latest=dispatches.get(r.id);
+      if(latest)openDispatchSession(latest,!review||!!latest.returnJobId)
+    }})
+  }
+  const coveredByDispatch=(chat,item)=>waitingDispatchTargets.some(target=>{
+    const agy=isAntigravity(chat||item);
+    if(target.agent==='antigravity'&&agy){
+      return (!!target.sessionId&&(chat?.agySession===target.sessionId||item?.session===target.sessionId))||
+        (!!target.jobId&&(chat?.pending===target.jobId||item?.id===target.jobId));
+    }
+    if(target.agent==='codex'&&!agy){
+      return (!!target.sessionId&&(chat?.thread===target.sessionId||item?.thread===target.sessionId))||
+        (!!target.jobId&&chat?.pending===target.jobId);
+    }
+    return false
+  });
   for(const item of [...hostActivity,...agyHostActivity]){
     const local=db.chats.find(c=>matchesActivityChat(c,item));
+    if(coveredByDispatch(local,item))continue;
     const label=sessionActivityLabel(local,item)||(item.active===false?'':'进行中');
     if(!label||local?.archived||(switcher&&(local===selected||(visibleSplit&&matchesActivityChat(visibleSplit,item))||label==='未读')))continue;
     const key=local?.id||(isAntigravity(item)?'agy:'+(item.session||item.id):'codex:'+item.thread);
     entries.set(key,{chat:local||item,title:local?.title||item.title,label,open:()=>openActivityChat(item)})
   }
   for(const c of db.chats){
-    if(c.archived||(switcher&&(c===selected||c===visibleSplit)))continue;
+    if(c.archived||coveredByDispatch(c,null)||(switcher&&(c===selected||c===visibleSplit)))continue;
     const label=sessionActivityLabel(c);
     if(!label||(switcher&&label==='未读'))continue;
     entries.set(c.id,{chat:c,title:c.title||'新聊天',label,open:()=>openCachedChat(c)})
-  }
-  const waiting=new Map();
-  for(const r of dispatches.values()){
-    if(!dispatchWait(r)||r.cancelRequested)continue;
-    const review=r.status==='waiting_approval',ref=review&&!r.returnJobId?r.to:r.from;
-    waiting.set('dispatch:'+r.id,{title:r.objective,chat:dispatchChatItem(ref),label:dispatchLabels[r.status],open:()=>{
-      const latest=dispatches.get(r.id);
-      if(latest)openDispatchSession(latest,!review||!!latest.returnJobId)
-    }})
   }
   return new Map([...waiting,...entries])
 }
@@ -4224,10 +4601,30 @@ function refreshActivity(interactive=false){
   if(devicePath&&agyAvailable!==false)requests.push(agyRequest('active',{paths}).then(result=>result.items||[]));
   activityRequest=Promise.allSettled(requests).then(([codex,agy])=>{
     const previous=JSON.stringify([hostActivity,agyHostActivity]);
-    if(codex.status==='fulfilled')hostActivity=codex.value.map(item=>({...item,shared:true}));
+    if(codex.status==='fulfilled'){
+      const previousCodex=hostActivity;
+      hostActivity=mergeActivitySnapshot(codex.value.map(item=>({...item,shared:true})),previousCodex,'codex');
+      let codexSaved=false;
+      for(const chat of db.chats){
+        if(!isAntigravity(chat)&&chat.thread&&chat.activeTurn&&!chat.pending&&
+           previousCodex.some(item=>item.thread===chat.thread)&&!hostActivity.some(item=>item.thread===chat.thread)){
+          chat.activeTurn=null;chat.externalWait=null;
+          const visible=(chat===current()&&chatViewVisible($('scroller')))||(visibleSideChat?.chat===chat&&chatViewVisible(visibleSideChat.form));
+          if(visible){
+            if(chat===current())void refreshCurrentHistory(chat,true);
+            else if(visibleSideChat?.chat===chat)void visibleSideChat.refreshHistory?.()
+          }else{
+            chat.unreadReply=true;codexSaved=true
+          }
+        }
+      }
+      if(codexSaved)save()
+    }
     if(agy?.status==='fulfilled'){
       const previousAgy=agyHostActivity;
-      agyHostActivity=agy.value.filter(item=>!completedAgyActivity.has(item.id)).map(item=>({...item,harness:'antigravity'}));
+      agyHostActivity=mergeActivitySnapshot(
+        agy.value.filter(item=>!completedAgyActivity.has(item.id)).map(item=>({...item,harness:'antigravity'})),
+        previousAgy,'antigravity');
       for(const chat of db.chats){
         if(runningAgyHistory.has(chat)&&previousAgy.some(item=>matchesActivityChat(chat,item))&&!agyActivityFor(chat)){
           if(!chat.agyQueueWaitingForHost)runningAgyHistory.delete(chat);
@@ -4245,8 +4642,85 @@ function refreshActivity(interactive=false){
       renderSidebarHistory();renderWorkbench()
     }
     renderActivity()
-  }).finally(()=>{completedAgyActivity.clear();activityRequest=null});
+  }).finally(()=>{completedAgyActivity.clear();activityPushes.clear();activityRequest=null});
   return activityRequest
+}
+function applySessionStatusPush(update){
+  if(!update||(update.agent!=='codex'&&update.agent!=='antigravity')||typeof update.status!=='string')return;
+  const sessionId=typeof update.sessionId==='string'?update.sessionId:'';
+  const jobId=typeof update.jobId==='string'?update.jobId:'';
+  if(!sessionId&&!jobId)return;
+  const isCodex=update.agent==='codex';
+  const isActive=update.status==='running'||update.status==='waiting_approval'||update.status==='waiting_question';
+  const isTerminal=update.status==='completed'||update.status==='failed'||update.status==='cancelled';
+  if(!isActive&&!isTerminal)return;
+  const key=update.agent+':'+(sessionId||jobId);
+  const previous=latestSessionPush.get(key);
+  if(previous&&JSON.stringify(previous)===JSON.stringify(update))return;
+  latestSessionPush.delete(key);latestSessionPush.set(key,update);
+  if(latestSessionPush.size>512)latestSessionPush.delete(latestSessionPush.keys().next().value);
+  if(activityRequest)activityPushes.set(key,update);
+  const flags=update.status==='waiting_approval'?['waitingOnApproval']:update.status==='waiting_question'?['waitingOnUserInput']:[];
+  const matching=db.chats.flatMap(owner=>[owner,...(owner.sideChats||(owner.sideChat?[owner.sideChat]:[]))])
+    .filter(c=>isCodex?(!isAntigravity(c)&&!!sessionId&&c.thread===sessionId):
+    (isAntigravity(c)&&((!!sessionId&&c.agySession===sessionId)||(!!jobId&&c.pending===jobId))));
+  let needSave=false;
+  if(isActive){
+    if(isCodex){
+      if(!sessionId)return;
+      const existing=hostActivity.find(item=>item.thread===sessionId);
+      const next={...(existing||{}),thread:sessionId,title:update.title||existing?.title||matching[0]?.title||'Codex 任务',
+        cwd:update.cwd||existing?.cwd||matching[0]?.cwd||'',running:true,active:true,activeFlags:flags,
+        waitingOnApproval:update.status==='waiting_approval',shared:true};
+      if(existing)Object.assign(existing,next);
+      else hostActivity=[...hostActivity,next];
+      for(const c of matching){
+        if(c.activeTurn&&!c.pending)c.externalWait=hostWaitLabel(flags)
+      }
+    }else{
+      if(agyAvailable===false)return;
+      const existing=agyHostActivity.find(item=>(!!sessionId&&item.session===sessionId)||(!!jobId&&item.id===jobId));
+      const next={...(existing||{}),harness:'antigravity',session:sessionId||existing?.session||null,id:jobId||existing?.id||null,
+        title:update.title||existing?.title||matching[0]?.title||'Antigravity 任务',
+        cwd:update.cwd||existing?.cwd||matching[0]?.cwd||'',running:true,waitingOnApproval:update.status==='waiting_approval'};
+      if(existing)Object.assign(existing,next);
+      else agyHostActivity=[...agyHostActivity,next]
+    }
+  }else{
+    if(isCodex){
+      if(sessionId)hostActivity=hostActivity.filter(item=>item.thread!==sessionId);
+      for(const c of matching){
+        if(c.activeTurn||c.externalWait){c.activeTurn=null;c.externalWait=null;needSave=true}
+        const visible=(c===current()&&chatViewVisible($('scroller')))||(visibleSideChat?.chat===c&&chatViewVisible(visibleSideChat.form));
+        if(visible){
+          if(!c.pending){
+            if(c===current())void refreshCurrentHistory(c,true);
+            else if(visibleSideChat?.chat===c)void visibleSideChat.refreshHistory?.()
+          }
+        }else if(update.status==='completed'||update.status==='failed'){
+          c.unreadReply=true;needSave=true
+        }
+      }
+      if(!matching.length&&sessionId&&(update.status==='completed'||update.status==='failed')){
+        const indexed=db.hostIndex?.find(item=>item.thread===sessionId);
+        if(indexed){indexed.unreadReply=true;needSave=true}
+      }
+    }else{
+      if(jobId&&activityRequest)completedAgyActivity.add(jobId);
+      agyHostActivity=agyHostActivity.filter(item=>!(sessionId&&item.session===sessionId)&&!(jobId&&item.id===jobId));
+      for(const c of matching){
+        runningAgyHistory.delete(c);
+        const visible=(c===current()&&chatViewVisible($('scroller')))||(visibleSideChat?.chat===c&&chatViewVisible(visibleSideChat.form));
+        if(visible){
+          if(!c.pending)void refreshAgyHistory(c,true)
+        }else if(update.status==='completed'||update.status==='failed'){
+          c.unreadReply=true;needSave=true
+        }
+      }
+    }
+  }
+  if(needSave)save();
+  renderSidebarHistory();renderActivity();renderWorkbench()
 }
 
 const routeLabels={LAN:'局域网直连',P2P:'点对点直连',TURN:'TURN 中继',Relay:'服务器中继',Disconnected:'SDK 未确认路径'};
@@ -4960,7 +5434,8 @@ function attachDropTarget(form,getChat){
   })
 }
 attachDropTarget($('composer'),current);
-const maxImageBytes=256*1024;
+const maxImageBytes=2*1024*1024;
+const maxUploadPreviewBytes=256*1024;
 function draftImageBytes(files){
   let bytes=0;
   for(const {url} of files){
@@ -4971,6 +5446,10 @@ function draftImageBytes(files){
   return bytes
 }
 const isDraftImage=file=>['image/png','image/jpeg','image/webp'].includes(file.type);
+function draftImagesNeedFit(files){
+  return draftImageBytes(files)>maxImageBytes||
+    files.some(file=>file.url&&!/^data:image\/(png|jpeg|webp);base64,/.test(file.url))
+}
 function imageMimeType(name){
   return ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif',
     svg:'image/svg+xml',avif:'image/avif',bmp:'image/bmp',ico:'image/x-icon'})[name.split('.').pop().toLowerCase()]
@@ -4989,7 +5468,7 @@ function imageDataUrl(file){
 }
 function storedImageFile(attachment){
   const comma=attachment.url.indexOf(','),header=attachment.url.slice(0,comma);
-  const type=/^data:(image\/(?:png|jpeg|webp));base64$/.exec(header)?.[1];
+  const type=/^data:(image\/[^;,]+);base64$/.exec(header)?.[1];
   if(!type)throw Error('无法读取草稿中的图片');
   const bytes=Uint8Array.from(atob(attachment.url.slice(comma+1)),ch=>ch.charCodeAt(0));
   return new File([bytes],attachment.name,{type})
@@ -4999,7 +5478,8 @@ async function fitDraftImage(file,budget){
   let bitmap,objectUrl;
   try{
     try{bitmap=await createImageBitmap(file)}catch{
-      objectUrl=URL.createObjectURL(file);bitmap=new Image();bitmap.src=objectUrl;await bitmap.decode()
+      objectUrl=URL.createObjectURL(file);bitmap=new Image();bitmap.src=objectUrl;
+      try{await bitmap.decode()}catch{throw Error('无法读取图片 '+file.name)}
     }
     const canvas=document.createElement('canvas'),width=bitmap.naturalWidth||bitmap.width,height=bitmap.naturalHeight||bitmap.height;
     const longest=Math.max(width,height),minScale=Math.min(1,320/longest);
@@ -5017,6 +5497,48 @@ async function fitDraftImage(file,budget){
       scale=Math.max(minScale,scale*Math.min(.8,Math.sqrt(budget/blob.size)*.95))
     }
   }finally{bitmap?.close?.();if(objectUrl)URL.revokeObjectURL(objectUrl)}
+}
+async function fitInlineImages(images,budget){
+  const keepOriginals=images.reduce((sum,file)=>sum+file.size,0)<=budget;
+  const copies=images.slice(),fitting=[];
+  for(const [index,file] of images.entries()){
+    if(keepOriginals&&isDraftImage(file))budget-=file.size;
+    else fitting.push({file,index})
+  }
+  fitting.sort((a,b)=>a.file.size-b.file.size);
+  for(const [i,{file,index}] of fitting.entries()){
+    const share=Math.floor(budget/(fitting.length-i));
+    if(share<=0)throw Error('剩余空间不足，请移除部分图片');
+    const copy=await fitDraftImage(file,share);
+    budget-=copy.size;copies[index]=copy
+  }
+  return copies
+}
+async function fitComposerImages(chat,original){
+  const draft=chat.draft;
+  readingFiles.set(chat,1);refreshAttachmentTray(chat);
+  try{
+    const images=original.filter(file=>file.url).map(storedImageFile);
+    const copies=await fitInlineImages(images,maxImageBytes);
+    let index=0;
+    const updated=await Promise.all(original.map(async attachment=>{
+      if(!attachment.url)return attachment;
+      const file=images[index],copy=copies[index++];
+      if(copy===file)return attachment;
+      const url=await imageDataUrl(copy);
+      if(attachment.uploadPath)return {...attachment,url};
+      return {...attachment,name:copy.name,size:copy.size,url}
+    }));
+    if(chat.files!==original||chat.draft!==draft||chat.archived||readingFiles.get(chat)!==1||
+       !composerChatVisible(chat)||!$('receiver-setup').hidden)return;
+    chat.files=updated;save();
+    return updated
+  }catch(error){toast(error.message||'无法处理图片')}
+  finally{
+    const left=readingFiles.get(chat)-1;
+    if(left)readingFiles.set(chat,left);else readingFiles.delete(chat);
+    refreshAttachmentTray(chat)
+  }
 }
 function refreshAttachmentTray(chat){
   if(current()===chat)composer();
@@ -5057,33 +5579,34 @@ async function uploadAttachment(chat,file,scope){
 }
 async function addLocalFiles(batch,chat=current()){
   if(!batch.length||chat.archived)return;
-  if(isAntigravity(chat)&&batch.every(isDraftImage))return addTextFiles(batch,true,chat);
   const scope=chat.thread?{thread:chat.thread}:chat.cwd?{cwd:chat.cwd,...(chat.projectId?{projectId:chat.projectId}:{})}:null;
   const prior=attachmentQueues.get(chat)||Promise.resolve();
   readingFiles.set(chat,(readingFiles.get(chat)||0)+1);refreshAttachmentTray(chat);
   const work=prior.catch(()=>{}).then(async()=>{
+    const images=batch.map(previewableFile);
+    if(isAntigravity(chat)&&images.every(Boolean))return addTextFiles(batch,images,chat);
     let supported=false;
     try{
       const res=await deviceFetch('/api/capabilities',{signal:AbortSignal.timeout(10000)});
       supported=res.ok&&(await res.json()).attachmentUpload===true
     }catch{/* Inline attachments also work in an offline draft. */}
     if(!supported||!scope){
-      const inline=batch.every(file=>isDraftImage(file)||file.type.startsWith('text/')||
+      const inline=batch.every((file,i)=>images[i]||file.type.startsWith('text/')||
         /\.(?:txt|md|csv|tsv|json|log|js|py|ts|html|css|xml|yaml|yml)$/i.test(file.name));
       if(!inline)throw Error(supported?'请先选择主机项目，再上传文件':'当前主机连接未提供文件上传');
-      await addTextFiles(batch,true,chat);return
+      await addTextFiles(batch,images,chat);return
     }
-    for(const file of batch){
+    for(const [i,file] of batch.entries()){
       const attachment=await uploadAttachment(chat,file,scope);
-      const preview=previewableFile(file);
+      const preview=images[i];
       if(preview){
-        const budget=maxImageBytes-draftImageBytes(chat.files);
+        const budget=maxUploadPreviewBytes-draftImageBytes(chat.files);
         if(budget>0){
           try{attachment.url=await imageDataUrl(await fitDraftImage(preview,budget))}
           catch{/* The original is still available through the host file preview. */}
         }
       }
-      chat.files=chat.files.concat(attachment);save();refreshAttachmentTray(chat)
+      chat.files=chat.files.concat(attachment);save();await saveTail;refreshAttachmentTray(chat)
     }
   });
   attachmentQueues.set(chat,work);
@@ -5095,68 +5618,26 @@ async function addLocalFiles(batch,chat=current()){
     refreshAttachmentTray(chat)
   }
 }
-function offerImageCopies(chat,batch=null){
-  const original=chat.files;
-  const active=()=>current()===chat||(visibleSideChat?.chat===chat&&visibleSideChat.form.isConnected&&!$('workbench').hidden);
-  const body=modal('图片超过附件大小限制');
-  const status=element('p','quiet','图片合计最多 256 KiB。可以缩小静态副本加入草稿，动图仅保留第一帧。');
-  const confirm=row(batch?'压缩后加入草稿':'压缩草稿中的图片','image',async()=>{
-    confirm.disabled=true;status.textContent='正在处理图片…';
-    try{
-      const files=batch||original.map(f=>f.url?storedImageFile(f):f);
-      const images=files.filter(isDraftImage).sort((a,b)=>a.size-b.size),copies=new Map();
-      let remaining=maxImageBytes-(batch?draftImageBytes(chat.files):0);
-      for(const [i,file] of images.entries()){
-        if(!active()||!body.contains(confirm)||!$('dialog').open)return;
-        const budget=Math.floor(remaining/(images.length-i));
-        if(budget<=0)throw Error('剩余空间不足，请移除部分图片');
-        const copy=await fitDraftImage(file,budget);
-        remaining-=copy.size;copies.set(file,copy)
-      }
-      if(!active()||!body.contains(confirm)||!$('dialog').open)return;
-      if(batch){
-        closeDialog();await addTextFiles(files.map(file=>copies.get(file)||file),false,chat)
-      }else{
-        const updated=await Promise.all(files.map(async(file,i)=>{
-          const copy=copies.get(file);
-          return copy&&copy!==file?{name:copy.name,size:copy.size,url:await imageDataUrl(copy)}:original[i]
-        }));
-        if(!active()||!body.contains(confirm)||!$('dialog').open)return;
-        if(chat.files!==original)throw Error('附件已变化，请重新检查草稿');
-        chat.files=updated;save();closeDialog();composer()
-      }
-    }catch(error){status.textContent=error.message||'无法处理图片';confirm.disabled=false}
-  });
-  body.append(status,confirm,row('取消','x',closeDialog))
-}
-async function addTextFiles(batch,offerCopies=true,c=current()){
-  if(!batch.length)return;
-  readingFiles.set(c,(readingFiles.get(c)||0)+1);resize();
-  if(visibleSideChat?.chat===c)visibleSideChat.sync();
-  try{
-    const imageFile=isDraftImage;
-    if(batch.filter(imageFile).reduce((sum,f)=>sum+f.size,0)+draftImageBytes(c.files)>maxImageBytes){
-      if(offerCopies&&draftImageBytes(c.files)<maxImageBytes){offerImageCopies(c,batch);return}
-      throw Error('图片合计最多 256 KiB')
+async function addTextFiles(batch,images,chat){
+  const textFiles=batch.filter((_,index)=>!images[index]);
+  if(textFiles.some(file=>file.size>14500))throw Error('单个文本附件最多 14500 字节');
+  if(textFiles.reduce((total,file)=>total+file.size,0)>16000)throw Error('正文与附件合计最多 16 KB');
+  const copies=await fitInlineImages(images.filter(Boolean),maxImageBytes-draftImageBytes(chat.files));
+  const added=[];
+  let index=0;
+  for(const [i,file] of batch.entries()){
+    if(images[i]){
+      const copy=copies[index++];
+      added.push({name:copy.name,size:copy.size,url:await imageDataUrl(copy)});
+    }else{
+      const text=await file.text();if(text.includes('\0'))throw Error('仅支持文本文件');
+      added.push({name:file.name,text})
     }
-    if(batch.some(f=>!imageFile(f)&&f.size>14500))throw Error('单个文本附件最多 14500 字节');
-    if(batch.filter(f=>!imageFile(f)).reduce((total,f)=>total+f.size,0)>16000)throw Error('正文与附件合计最多 16 KB');
-    const added=[];
-    for(const f of batch){
-      if(imageFile(f)){const url=await imageDataUrl(f);added.push({name:f.name,size:f.size,url});continue}
-      const text=await f.text();if(text.includes('\0'))throw Error('仅支持文本文件');
-      added.push({name:f.name,text})
-    }
-    const files=c.files.concat(added);
-    if(draftImageBytes(files)>maxImageBytes)throw Error('图片合计最多 256 KiB');
-    if(new TextEncoder().encode(promptWithFiles(c.draft.trim(),files)).length>16000)throw Error('正文与附件合计最多 16 KB');
-    c.files=files;save()
-  }catch(err){toast(err.message||'读取附件失败')}
-  finally{
-    const left=readingFiles.get(c)-1;if(left)readingFiles.set(c,left);else readingFiles.delete(c);
-    if(c===current())composer()
-    else if(visibleSideChat?.chat===c)visibleSideChat.sync()
   }
+  const files=chat.files.concat(added);
+  if(draftImageBytes(files)>maxImageBytes)throw Error('剩余空间不足，请移除部分图片');
+  if(new TextEncoder().encode(promptWithFiles(chat.draft.trim(),files)).length>16000)throw Error('正文与附件合计最多 16 KB');
+  chat.files=files;save();await saveTail
 }
 function pasteComposerFiles(event,chat){
   const files=Array.from(event.clipboardData?.files||[]);
@@ -5320,7 +5801,7 @@ promptBox.addEventListener('compositionend',()=>{composingPrompt=false;updateMen
 promptBox.onblur=()=>{enterKeyDown=false;composingPrompt=false;closeMentions()};
 promptBox.oninput=()=>{
   const chat=current();chat.draft=promptBox.value;
-  try{persistDraft(chat)}catch{storageFull()}
+  try{persistDraft(chat)}catch{storageWarning('草稿暂时无法保存，请保留当前页面。')}
   updateEnterHint();resize();updateMentions()
 };
 function acceptSuggestion(event){
@@ -5444,6 +5925,7 @@ async function* turnUpdates(id){
       for await(const snapshot of eventSnapshots(id)){
         retryDelay=1000;misses=0;yield snapshot
       }
+      yield {syncOnly:'catchup'};
       nextStream=Date.now()+retryDelay;retryDelay=Math.min(retryDelay*2,15000)
     }
     let job;
@@ -5453,7 +5935,7 @@ async function* turnUpdates(id){
         const snapshot=await res.json();
         if(snapshot?.id===id){job=snapshot;misses=0}
       }
-      else if(await submissionMissing(res)&&++misses>3)job={status:'error',error:'找不到本轮提交记录，请重新发送。'}
+      else if(await submissionMissing(res)&&++misses>3)job={status:'error',receiptUnknown:true,error:'接收端暂时找不到此任务，请核对主机记录。'}
     }catch{}
     yield job||null;
     const delay=canStream?Math.max(0,Math.min(1000,nextStream-Date.now())):job?180:1000;
@@ -5507,6 +5989,8 @@ async function confirmSubmission(c,id,firstAttempt){
   let delay=500;
   while(c.pending===id){
     try{
+      if(firstAttempt)await saveTail;
+      if(c.pending!==id)return false;
       let accepted=false;
       if(!firstAttempt){
         const existing=await deviceFetch('/api/turn/'+id,{cache:'no-store',signal:AbortSignal.timeout(10000)});
@@ -5534,6 +6018,7 @@ async function confirmSubmission(c,id,firstAttempt){
       entry.confirmed=true;save();return true
     }catch{
       firstAttempt=false;c.phase='正在核对提交状态…';
+      markTurnSync(c,'offline');
       if(current()===c)messages(false);else if(visibleSideChat?.chat===c)visibleSideChat.sync();
       const online=await waitForConnectionRetry(delay);
       delay=online?500:Math.min(delay*2,8000)
@@ -5555,12 +6040,16 @@ async function poll(c,firstAttempt=false){
   const id=c.pending;if(!id||observedChats.get(c)===id)return;
   observedChats.set(c,id);
   try{if(!isAntigravity(c)&&!await confirmSubmission(c,id,firstAttempt))return;
-    let lastView='';for await(const j of (isAntigravity(c)?agyUpdates(c,id):turnUpdates(id))){
+    let lastView='',lastCheckpoint=0,checkpoint;
+    for await(const j of (isAntigravity(c)?agyUpdates(c,id):turnUpdates(id))){
     if(c.pending!==id)break;
-    if(!j){
-      lastView='';
+    if(!j||j.syncOnly){
+      markTurnSync(c,j?.syncOnly||'offline');
+      if(current()===c)messages(false);
+      if(visibleSideChat?.chat===c)visibleSideChat.sync();
       continue
     }
+    markTurnSync(c,j.reconnecting?'catchup':'synced');
     if(j.observedTextAt!=null&&c.firstTextTiming?.job!==id){
       const timing=firstTextTiming(j);
       if(timing){
@@ -5573,11 +6062,12 @@ async function poll(c,firstAttempt=false){
     }
     if(Object.hasOwn(j,'threadServiceTier'))c.threadServiceTier=j.threadServiceTier;
     const oldWait=localWaitLabel(c);
-    const nextRequests=j.status==='waiting'?j.inputRequests||{}:{};
+    const nextRequests=j.reconnecting&&!j.inputRequests?c.inputRequests||{}:j.status==='waiting'?j.inputRequests||{}:{};
     for(const token of Object.keys(c.inputRequests||{})){
       if(!Object.hasOwn(nextRequests,token))try{pageStorage.removeItem(questionDraftKey(c,token))}catch{}
     }
-    c.turn=j.turn||null;c.inputRequests=nextRequests;if(current()===c)pendingQuestions(c);
+    if(!j.reconnecting||j.turn)c.turn=j.turn||null;
+    c.inputRequests=nextRequests;if(current()===c)pendingQuestions(c);
     if(visibleSideChat?.chat===c&&visibleSideChat.questions.isConnected)pendingQuestions(c,visibleSideChat.questions);
     if(Object.hasOwn(j,'goal')){c.goal=j.goal;if(current()===c)renderGoal(c)}
     for(const message of j.supplements||[])addSupplement(c,message);
@@ -5591,6 +6081,10 @@ async function poll(c,firstAttempt=false){
       if(Number.isSafeInteger(j.turnDurationMs)&&j.turnDurationMs>=0){
         const final=c.messages.findLast(m=>m.turn===j.turn&&(m.role==='assistant'||m.role==='status'));
         if(final)final.turnDurationMs=j.turnDurationMs
+      }
+      if(j.changedFiles?.length){
+        const final=c.messages.findLast(m=>m.turn===j.turn&&(m.role==='assistant'||m.role==='status'));
+        if(final)final.changedFiles=j.changedFiles
       }
       c.parent=id;c.thread=j.thread;c.pending=null;c.error=null;
       if(j.status==='done'&&!db.chats.includes(c)&&c.messages.some(m=>m.turn===j.turn&&m.role==='assistant'&&m.text)){
@@ -5623,8 +6117,17 @@ async function poll(c,firstAttempt=false){
     if(oldWait!==localWaitLabel(c)||!c.pending)renderSidebarHistory();
     if(c.outbox?.id===id&&(j.turn||!c.pending))delete c.outbox;
     const content=ordered??[c.preview,c.items,j.stepPlan,j.proposedPlans];
-    const view=JSON.stringify([c.pending,c.turn,c.phase,content,c.error,c.messages.length,c.messages.at(-1)?.images?.length]);
-    if(view!==lastView){lastView=view;if(!c.pending)save();if(current()===c)messages(false);if(visibleSideChat?.chat===c)visibleSideChat.sync()}
+    const view=JSON.stringify([c.pending,c.turn,c.phase,content,c.error,c.messages.length,c.messages.at(-1)?.images?.length,
+      c.connectionSync,localWaitLabel(c),c.lastSyncAt&&Math.floor(c.lastSyncAt/1000)]);
+    if(view!==lastView){
+      lastView=view;
+      const changed=checkpoint!==c.preview||j.reconnecting&&checkpoint===undefined;
+      if(!c.pending||changed&&(!lastCheckpoint||Date.now()-lastCheckpoint>=750||j.reconnecting)){
+        checkpoint=c.preview;lastCheckpoint=Date.now();save();
+        if(j.reconnecting||!c.pending)await saveTail
+      }
+      if(current()===c)messages(false);if(visibleSideChat?.chat===c)visibleSideChat.sync()
+    }
     if(oldWait!==localWaitLabel(c)||!c.pending){renderActivity();renderWorkbench()}
     if(!c.pending){
       if(isAntigravity(c)&&current()===c)composer();
@@ -5644,9 +6147,14 @@ async function poll(c,firstAttempt=false){
   }}finally{if(observedChats.get(c)===id)observedChats.delete(c);if(visibleSideChat?.chat===c)visibleSideChat.sync()}
 }
 async function steer(c,externalSideTurn=null){
-  const draft=c.draft.trim(),files=c.files||[],id=c.pending||c.thread,turn=c.pending?c.turn:(externalSideTurn||c.activeTurn);
+  const draft=c.draft.trim(),originalFiles=c.files,id=c.pending||c.thread,turn=c.pending?c.turn:(externalSideTurn||c.activeTurn);
+  let files=originalFiles;
   if(!turn||!id||c.stopping===turn||c.steering||readingFiles.has(c)||(!draft&&!files.length))return;
-  if(draftImageBytes(files)>maxImageBytes){offerImageCopies(c);return}
+  if(draftImagesNeedFit(files)){
+    files=await fitComposerImages(c,originalFiles);
+    if(!files||readingFiles.has(c)||c.steering||c.stopping===turn||(c.pending||c.thread)!==id||
+       (c.pending?c.turn:(externalSideTurn||c.activeTurn))!==turn)return
+  }
   const images=files.filter(f=>f.url).map(f=>f.url);
   const text=promptWithFiles(draft,files);
   if(new TextEncoder().encode(text).length>16000){toast('单条消息最多 16 KB');return}
@@ -5662,7 +6170,7 @@ async function steer(c,externalSideTurn=null){
       const data=await r.json();if(!r.ok||data.turn!==turn)throw Error(data.error||'主机未确认补充要求')
     }catch(error){if(!controller.signal.aborted)throw error}
     if(!externalSideTurn)addSupplement(c,{turn,clientId:payload.request,text:payload.text,images:payload.images},true);
-    if(c.draft.trim()===draft)c.draft='';c.files=(c.files||[]).filter(f=>!files.includes(f));
+    if(c.draft.trim()===draft)c.draft='';c.files=c.files.filter(f=>!files.includes(f));
     delete c.steerRequest;return true
   }catch(e){toast(e.message)}finally{
     pendingSteerReceipts.delete(c);delete c.steering;save();
@@ -5701,7 +6209,8 @@ function registerAgyQueue(c,id){
   for(const item of c.agyQueue||[]){
     if(item.paused)continue;
     if(!agyQueueRequests.has(item)){
-      const request=previous.then(ready=>{
+      const request=previous.then(async ready=>{
+        await saveTail;
         if(!ready||c.pending!==id||!c.agyQueue.includes(item))return false;
         return agyRequest('submit',{...agyPayload(c,item),session:c.agySession||null,afterJobId:id,queue:true}).then(()=>true,()=>false)
       });
@@ -5753,6 +6262,7 @@ function renderAgyQueue(c,bar,field){
     line.append(preview);
     if(item.images.length)line.append(element('span','agy-queue-images',item.images.length+' 张'));
     const now=element('button','agy-queue-now','立即发送');now.type='button';
+    now.title=agyRunning(c)?'停止当前任务并发送此消息':'发送此消息';
     now.onclick=()=>void sendAgyQueuedNow(c,item);now.disabled=!canSend||!!c.agyPromoteNextId;
     const edit=element('button','','编辑');edit.type='button';edit.onclick=()=>removeAgyQueued(c,item,field);
     const remove=btn('移除','x',()=>removeAgyQueued(c,item));
@@ -5763,7 +6273,7 @@ function renderAgyQueue(c,bar,field){
 function attachAgyTurn(c,item,fromQueue=false){
   const {id,text,files,prompt,images}=item;
   delete c.agySessionPrecreated;delete c.agyQueueWaitingForHost;runningAgyHistory.delete(c);
-  c.agyOutbox={...agyPayload(c,item),...(fromQueue?{fromQueue:true}:{})};
+  c.agyOutbox={...agyPayload(c,item),draft:text,files,...(fromQueue?{fromQueue:true}:{})};
   c.pending=id;c.error=null;c.preview='';c.items=[];c.turn=null;c.stopping=false;c.phase='正在发送…';
   if(!c.messages.length)c.title=(text||attachmentTitle(files[0])||'Antigravity').slice(0,45);
   c.messages.push({role:'user',text:submittedMessageText(text,files),agyPrompt:prompt,images,...imageOriginals(files),submissionId:id});
@@ -5778,13 +6288,17 @@ function startNextAgyQueued(c,item=null){
   attachAgyTurn(c,next,true)
 }
 async function submitAgyTurn(c,trigger=$('model-picker')){
-  const submittedDraft=c.draft,text=submittedDraft.trim(),files=c.files;
+  const submittedDraft=c.draft,text=submittedDraft.trim(),originalFiles=c.files;
   if(text==='/model'){await modelPicker(false,false,c,trigger);return}
   if(sessionPreparations.has(c)){try{await sessionPreparations.get(c)}catch(error){toast(error.message);return}}
-  if(!composerChatVisible(c)||!isAntigravity(c)||c.archived||c.historyMissing||c.draft!==submittedDraft||c.files!==files||
-    readingFiles.has(c)||(!text&&!files.length))return;
+  if(!composerChatVisible(c)||!isAntigravity(c)||c.archived||c.historyMissing||c.draft!==submittedDraft||c.files!==originalFiles||
+    readingFiles.has(c)||(!text&&!originalFiles.length))return;
   if(!c.cwd){await chooseComposerProject(c);return}
-  if(draftImageBytes(files)>maxImageBytes){offerImageCopies(c);return}
+  let files=originalFiles;
+  if(draftImagesNeedFit(files)){
+    files=await fitComposerImages(c,originalFiles);
+    if(!files||readingFiles.has(c)||!isAntigravity(c)||c.historyMissing)return
+  }
   const prompt=promptWithFiles(text,files),images=files.filter(f=>f.url).map(f=>f.url);
   if(new TextEncoder().encode(prompt).length>16000||images.length>4){toast('消息最多 16 KB，可附 4 张图片');return}
   const item={id:crypto.randomUUID(),prompt,text,displayText:submittedMessageText(text,files),images,files,
@@ -5810,7 +6324,7 @@ function queueCodexTurn(c,submittedDraft,files){
   c.files=[];c.draft='';c.updated=Date.now();syncQueuedTurn(c);
   return id
 }
-$('composer').onsubmit=async e=>{e.preventDefault();const c=current(),submittedDraft=c.draft,text=submittedDraft.trim(),files=c.files;if(c.historyMissing||c.archived||!$('receiver-setup').hidden)return;const command=composerCommands(text.toLowerCase()).find(item=>'/'+item.name===text.toLowerCase());
+$('composer').onsubmit=async e=>{e.preventDefault();const c=current(),submittedDraft=c.draft,text=submittedDraft.trim(),originalFiles=c.files;if(c.historyMissing||c.archived||!$('receiver-setup').hidden)return;const command=composerCommands(text.toLowerCase()).find(item=>'/'+item.name===text.toLowerCase());
   if(isAntigravity(c))return submitAgyTurn(c);
   if(command&&['model','plan'].includes(command.name)){openComposerCommand(command.name,{start:0,end:submittedDraft.length});return}
   if(savingGoals.has(c))return;
@@ -5821,10 +6335,10 @@ $('composer').onsubmit=async e=>{e.preventDefault();const c=current(),submittedD
     return
   }
   if(c.goalMode){submitGoal(c,text);return}
+  let files=originalFiles;
   if(/^\/side(?:\s|$)/.test(text)){
     if(!c.thread){toast('当前聊天开始后才能使用 /side');return}
     if(readingFiles.has(c))return;
-    if(draftImageBytes(files)>maxImageBytes){offerImageCopies(c);return}
     const question=text.slice(5).trim();
     if(new TextEncoder().encode(promptWithFiles(question,files)).length>16000){toast('单条消息最多 16 KB');return}
     openRecord(sideChatTab);
@@ -5836,7 +6350,10 @@ $('composer').onsubmit=async e=>{e.preventDefault();const c=current(),submittedD
     return
   }
   if(c.pending||c.activeTurn){await steer(c);return}if(readingFiles.has(c)||(!text&&!files.length))return;
-  if(draftImageBytes(files)>maxImageBytes){offerImageCopies(c);return}
+  if(draftImagesNeedFit(files)){
+    files=await fitComposerImages(c,originalFiles);
+    if(!files||readingFiles.has(c)||c.pending||c.activeTurn||c.goalMode||c.historyMissing)return
+  }
   const prompt=promptWithFiles(text,files);if(new TextEncoder().encode(prompt).length>16000){toast('单条消息最多 16 KB');return}
   const foreground=document.hidden?null:{started:performance.now(),selection:selectionRevision,foreground:foregroundRevision};
   let native;
@@ -5882,9 +6399,6 @@ async function checkDirectoryHead(pushed=false){
 const renamesDuringReads=new Set();
 let directoryEvents,directoryWake,seenDirectoryRevision;
 function syncDirectoryEvents(){
-  if(document.visibilityState!=='visible'){
-    directoryEvents?.close();directoryEvents=null;clearTimeout(directoryWake);return
-  }
   if(directoryEvents||typeof EventSource!=='function')return;
   directoryEvents=new EventSource(devicePath+'/api/directory-events');
   directoryEvents.addEventListener('device-name',event=>{
@@ -5895,6 +6409,11 @@ function syncDirectoryEvents(){
     renderReceiverName();if($('plugin-page').hidden)renderChatTitle(current())
   });
   directoryEvents.addEventListener('device-access-lost',leaveRevokedDevice);
+  directoryEvents.addEventListener('session-status',event=>{
+    let update;
+    try{update=JSON.parse(event.data)}catch{return}
+    applySessionStatusPush(update)
+  });
   directoryEvents.addEventListener('thread-name',event=>{
     let rename;
     try{rename=JSON.parse(event.data)}catch{return}
@@ -6306,16 +6825,20 @@ function projectCatalog(cwd){
   }
   return catalog
 }
-function persistProjectCatalog(catalog){
-  const name=catalogPrefix+catalog.cwd;
+function persistProjectCatalog(catalog,scope=deviceScope){
   try{
-    const prior=chatStorage.keys().filter(k=>k!==name&&k.startsWith(catalogPrefix));
-    if(prior.length>=8){
-      const dates=prior.map(k=>[k,readStoredObject(chatStorage.getItem(k))?.updated||0]);
-      dates.sort((a,b)=>a[1]-b[1]);
-      for(const [old] of dates.slice(0,prior.length-7))chatStorage.removeItem(old)
+    const storage=browserStorage('localStorage'),name=(scope?'receiver:'+scope+':':'')+catalogPrefix+catalog.cwd;
+    const value=JSON.stringify(catalog),budget=128*1024;
+    if(value.length>budget)return;
+    const prior=Object.keys(storage).filter(k=>k!==name&&k.replace(/^receiver:[a-f0-9]{64}:/,'').startsWith(catalogPrefix))
+      .map(key=>{const raw=storage.getItem(key);return {key,size:raw?.length||0,updated:readStoredObject(raw)?.updated||0}});
+    prior.sort((a,b)=>b.updated-a.updated);
+    let used=value.length,kept=0;
+    for(const entry of prior){
+      if(kept>=7||used+entry.size>budget)storage.removeItem(entry.key);
+      else{kept++;used+=entry.size}
     }
-    chatStorage.setItem(name,JSON.stringify(catalog))
+    storage.setItem(name,value)
   }catch{/* In-memory catalogs remain usable when browser storage is full. */}
 }
 function catalogNeedsRefresh(cwd){
@@ -6347,7 +6870,6 @@ function fetchModelCatalog(cwd=''){
     if(!res.ok||!fresh.models?.length)throw Error(fresh.error||'主机没有返回模型');
     const catalog={cwd,canSetServiceTier:fresh.canSetServiceTier,defaults:fresh.defaults,models:fresh.models,recentConfigurations:fresh.recentConfigurations||[],updated:Date.now()};
     projectCatalogs.set(cwd,catalog);persistProjectCatalog(catalog);
-    if((current()?.cwd||'')===cwd)db.modelCatalog=catalog;
     const defaults=fresh.defaults;
     if(defaults?.model){
       for(const c of db.chats.flatMap(owner=>[owner,...(owner.sideChats||(owner.sideChat?[owner.sideChat]:[]))])){
@@ -6372,7 +6894,7 @@ function fetchModelCatalog(cwd=''){
 function tierIcon(id){return id==='ultrafast'?'speed-ultrafast':id==='priority'?'speed-fast':'speed'}
 function displayedSpeed(c,model){
   if(!model)return;
-  const selected=c.speedChoice?.model===model.id?c.speedChoice.id:null;
+  const selected=c.speedChoice&&c.speedChoice.model===model.id?c.speedChoice.id:null;
   const project=db.projectModelDefaults?.[c.cwd||'']?.defaults?.serviceTier;
   const id=selected??(c.thread?c.threadServiceTier:null)??project??model.defaultServiceTier;
   return model?.serviceTiers?.find(tier=>tier.id===id)
@@ -6545,7 +7067,7 @@ async function modelPicker(force=false,openList=false,c=current(),trigger=$('mod
     function rememberConfiguration(){
       const active=activeConfiguration();
       const recent=recentConfigurations().filter(item=>!sameConfiguration(item,active));
-      try{chatStorage.setItem(recentKey,JSON.stringify([active,...recent].slice(0,3)))}catch{storageFull()}
+      try{chatStorage.setItem(recentKey,JSON.stringify([active,...recent].slice(0,3)))}catch{}
     }
     function finishChoice(model){
       if(openList){closeDialog();promptBox.focus();return}
@@ -7003,8 +7525,9 @@ setInterval(checkClientVersion,60000);
 const sessionPreparations=new WeakMap();
 let agyAvailable,agyDirectoryRequest,agyDirectoryChecked=0;
 const agyProjectRequests=new Map(),agyProjectChecked=new Map();
+async function startWorkbench(){
+await initializeChatStorage();
 const previousHarness=chatStorage.getItem('assistant');
-if(devicePath)migrateAgyChats();
 if(previousHarness==='antigravity'&&!isAntigravity(current())){
   let selected;try{selected=JSON.parse(chatStorage.getItem('antigravity:selected'))}catch{}
   const target=db.chats.find(c=>isAntigravity(c)&&c.id===selected)||db.chats.find(isAntigravity);
@@ -7033,12 +7556,13 @@ watchDispatches();document.addEventListener('visibilitychange',watchDispatches);
 setInterval(()=>{if(!document.hidden&&dispatches.size)dispatchTimes()},1000);
 mobile.addEventListener('change',renderWorkspaceSwitcher);
 syncDirectoryEvents();
-document.addEventListener('visibilitychange',syncDirectoryEvents);
 setInterval(checkDirectoryHead,30000);
 document.addEventListener('visibilitychange',checkDirectoryHead);
 document.addEventListener('visibilitychange',refreshAgyDirectory);
 window.addEventListener('focus',checkDirectoryHead);
 setTimeout(checkForegroundTurn,12000);
+}
+void startWorkbench();
 
 
 async function agyRequest(action,body={}){
@@ -7073,17 +7597,27 @@ async function* agyUpdates(c,id){
   while(c.pending===id){
     try{
       const outbox=c.agyOutbox;
+      let job;
       if(outbox){
-        const {fromQueue,...payload}=outbox;
-        await agyRequest('submit',payload)
+        if(outbox.attempted){
+          try{job=await agyRequest('status',{id})}catch(error){if(error.status!==404)throw error}
+        }
+        if(!job){
+          if(c.pending!==id)return;
+          const {fromQueue,attempted,draft,files,...payload}=outbox;
+          outbox.attempted=true;save();
+          await saveTail;if(c.pending!==id)return;
+          await agyRequest('submit',payload)
+        }
       }
-      const job=await agyRequest('status',{id});
+      job??=await agyRequest('status',{id});
+      if(c.pending!==id)return;
       if(outbox?.fromQueue&&['paused','cancelled'].includes(job.status)){
         // A paused receiver job keeps its original ID for idempotent submissions.
         const nextId=crypto.randomUUID();
         const message=c.messages.find(m=>m.submissionId===id);
         if(message)message.submissionId=nextId;
-        c.agyOutbox={...outbox,id:nextId,fromQueue:false};c.pending=nextId;
+        c.agyOutbox={...outbox,id:nextId,fromQueue:false,attempted:false};c.pending=nextId;
         save();void poll(c);return
       }
       if(outbox){delete c.agyOutbox;save()}
@@ -7092,6 +7626,7 @@ async function* agyUpdates(c,id){
       const status=a?'waiting':({stopped:'interrupted',disconnected:'error',paused:'error',cancelled:'error'})[job.status]||job.status;
       if(status==='preparing'||status==='running'||status==='waiting')registerAgyQueue(c,id);
       yield {status,turn:job.session?id:null,answer:job.text,error:job.error,usage:job.usage,
+        reconnecting:job.reconnecting,changedFiles:job.changedFiles,turnDurationMs:job.turnDurationMs,
         phase:a?'等待审批':job.activity||(status==='preparing'?'正在连接 Antigravity…':'等待 Antigravity 响应…'),
         activityRows:job.rows?.map(row=>({...row,turn:id})),
         progress:{message:job.text,started:true},inputRequests:a?{[a.token]:[{id:'decision',question:a.title,
@@ -7099,26 +7634,18 @@ async function* agyUpdates(c,id){
       if(['done','interrupted','error'].includes(status))return
     }catch(error){
       if(error.status>=400&&error.status<500&&error.status!==429){
-        if(c.agyOutbox){c.draft=c.agyOutbox.prompt;c.files=c.agyOutbox.images.map((url,i)=>({name:'图片 '+(i+1),url}));c.messages=c.messages.filter(m=>m.submissionId!==id);delete c.agyOutbox}
+        if(c.agyOutbox?.id===id){
+          const {draft,prompt,files,images}=c.agyOutbox;
+          c.draft=[draft??prompt,c.draft].filter(Boolean).join('\n');
+          c.files=[...(files??images.map((url,i)=>({name:'图片 '+(i+1),url}))),...c.files];
+          c.messages=c.messages.filter(m=>m.submissionId!==id);delete c.agyOutbox
+        }
         yield {status:'error',error:error.message};return
       }
-      yield {reconnecting:true}
+      yield {syncOnly:'offline'}
     }
     await new Promise(resolve=>setTimeout(resolve,650))
   }
-}
-function migrateAgyChats(){
-  if(chatStorage.getItem('antigravity:migrated'))return;
-  let old;try{old=JSON.parse(chatStorage.getItem('antigravity:chats')||'[]')}catch{return}
-  for(const c of old){
-    if(db.chats.some(chat=>chat.id===c.id))continue;
-    const messages=[...c.messages];
-    if(c.outbox)messages.push({role:'user',text:c.outbox.prompt,images:c.outbox.images,submissionId:c.outbox.id});
-    db.chats.push({...newChat(),id:c.id,harness:'antigravity',cwd:c.cwd,agySession:c.session,title:c.title,
-      draft:c.outbox?'':c.draft,files:(c.outbox?[]:c.images||[]).map((url,i)=>({name:'图片 '+(i+1),url})),messages,
-      agyOutbox:c.outbox,pending:c.pending,agyModel:c.model,agyMode:c.mode,error:c.error})
-  }
-  if(old.length){save();if(old.every(c=>chatStorage.getItem(chatPrefix+c.id)))chatStorage.setItem('antigravity:migrated','1')}
 }
 async function discoverAgyChats(cwd){
   if(!devicePath||!cwd||agyAvailable===false)return;

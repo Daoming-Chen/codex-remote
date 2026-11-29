@@ -39,6 +39,8 @@ const turnWindow = z.union([
 
 const schemas = {
   'account/read': z.object({ refreshToken: z.literal(false).optional() }).strict(),
+  // [codex-remote-hook] Codex account quota, model defaults, chunked attachment upload, goals, settings & per-turn options
+  'account/rateLimits/read': z.object({}).strict(),
   'model/list': z.object({
     cursor,
     limit: z.number().int().min(1).max(100).optional(),
@@ -67,6 +69,35 @@ const schemas = {
     searchTerm: z.string().max(1024).optional(),
   }).strict(),
   'thread/read': z.object({ threadId: id, includeTurns: z.boolean().optional() }).strict(),
+  'dsh/modelDefaults': z.object({
+    cwd: z.string().min(1).max(4096).optional(),
+  }).strict(),
+  'dsh/attachmentUpload': z.object({
+    id: z.string().uuid(),
+    threadId: id.optional(),
+    cwd: z.string().min(1).max(4096).optional(),
+    name: z.string().min(1).max(180),
+    total: z.number().int().min(0).max(64 * 1024 * 1024),
+    offset: z.number().int().min(0).max(64 * 1024 * 1024),
+    data: z.string().max(174764),
+  }).strict().refine((params) => (params.threadId === undefined) !== (params.cwd === undefined)),
+  'thread/goal/get': z.object({ threadId: id }).strict(),
+  'thread/goal/set': z.object({
+    threadId: id,
+    origin: z.literal('user'),
+    objective: z.string().trim().min(1).max(131072).optional(),
+    status: z.enum(['active', 'paused']).optional(),
+    tokenBudget: z.number().int().positive().nullable().optional(),
+  }).strict(),
+  'thread/goal/clear': z.object({ threadId: id, origin: z.literal('user') }).strict(),
+  'thread/settings/update': z.object({
+    threadId: id,
+    permissionPreset,
+    approvalsReviewer: z.enum(['user', 'auto_review']),
+    model: z.string().min(1).max(128).optional(),
+    effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
+    serviceTier: z.enum(['priority', 'ultrafast']).nullable().optional(),
+  }).strict(),
   'dsh/sessionHistory': z.object({
     threadId: id,
     beforeSeq: z.number().int().nonnegative().optional(),
@@ -86,6 +117,7 @@ const schemas = {
     model: z.string().min(1).max(128).optional(),
     personality: z.string().min(1).max(64).optional(),
     permissionPreset: permissionPreset.optional(),
+    useHostPermissions: z.literal(true).optional(),
   }).strict(),
   'thread/resume': z.object({
     threadId: id,
@@ -104,6 +136,8 @@ const schemas = {
   'turn/start': z.object({
     threadId: id,
     input,
+    serviceTierForTurn: z.enum(['default', 'priority', 'ultrafast']).optional(),
+    approvalsReviewer: z.enum(['user', 'auto_review']).optional(),
     model: z.string().min(1).max(128).optional(),
     effort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']).optional(),
     summary: z.enum(['auto', 'concise', 'detailed', 'none']).optional(),

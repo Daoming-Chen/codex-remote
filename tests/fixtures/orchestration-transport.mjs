@@ -2,7 +2,7 @@ export const device='orchestration-fixture',threadId='10000000-0000-4000-8000-00
 export const bindReceiverDevice=()=>{},requireReceiverIdentity=async()=>{};
 export const listReceiverDevices=async()=>[{deviceId:device,name:'Fixture',online:true}];
 const turns=[{id:'10000000-0000-4000-8000-000000000002',status:'completed',items:[
-  {type:'agentMessage',text:'检查构建结果'}
+  {type:'agentMessage',text:'检查构建结果\n\n'+'历史消息。\n\n'.repeat(65)}
 ]}];
 const thread=()=>({id:threadId,name:'构建',cwd:'/project',projectId:'project',turns});
 const created=new Map();
