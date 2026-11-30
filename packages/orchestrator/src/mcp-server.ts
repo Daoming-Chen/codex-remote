@@ -1,8 +1,11 @@
 import {createInterface} from 'node:readline';
+import {randomUUID} from 'node:crypto';
 import type {DispatchRecord,DispatchRequest,SessionRef} from '../../protocol/orchestration.ts';
+import {codexEfforts,codexServiceTiers} from '../../protocol/orchestration.ts';
 type Host={
  list(filter?:{id?:string;cwd?:string}):{records:DispatchRecord[]};
  dispatch(body:DispatchRequest,cli?:boolean):Promise<DispatchRecord>;
+ dispatchLocal?(body:DispatchRequest):Promise<DispatchRecord>;
  interrupt(id:string,params:any):Promise<unknown>;
  subscribe(listener:(record:DispatchRecord)=>void):()=>void;
 };
@@ -12,14 +15,19 @@ function tool(name:string,description:string,properties:object,required:string[]
 }
 const tools=[
  tool('list_workers','List worker dispatches.',{}),
- tool('dispatch_worker','Delegate a substantial autonomous Goal. Declare disjoint writePaths for parallel writes, or [] for read-only work. Returns immediately.',{
- targetAgent:{enum:['antigravity','codex']},sessionId:str,objective:str,prompt:str,writePaths:{type:'array',items:str},useGoal:{type:'boolean',default:true},tokenBudget:{type:'integer',minimum:1},onBusy:{enum:['interrupt','steer','queue'],default:'interrupt'},operationId:str
+ tool('dispatch_worker','Delegate work. Name a worker or a previous dispatch to continue it. Set useGoal for an autonomous Codex Goal. Declare disjoint writePaths for parallel writes, or [] for read-only work. Returns immediately.',{
+ targetAgent:{enum:['antigravity','codex']},sessionId:str,workerId:str,resumeDispatchId:str,objective:str,prompt:str,writePaths:{type:'array',items:str},useGoal:{type:'boolean'},tokenBudget:{type:'integer',minimum:1},onBusy:{enum:['interrupt','steer','queue']},operationId:str,
+ codexSettings:{type:'object',properties:{model:str,effort:{enum:codexEfforts},serviceTier:{enum:codexServiceTiers}},additionalProperties:false}
  },['targetAgent','objective','prompt']),
  tool('interrupt_worker','Interrupt or steer a worker.',{dispatchId:str,mode:{enum:['interrupt','steer']},redirectPrompt:str},['dispatchId']),
  tool('read_worker_status','Read the current worker snapshot.',{dispatchId:str},['dispatchId']),
  tool('wait_workers','Wait for a worker event.',{dispatchIds:{type:'array',items:str},timeoutMs:{type:'integer',minimum:0,maximum:60000}})
 ];
-export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionRef;signal?:AbortSignal}={}){
+const localTools=tools.map(definition=>({
+ ...definition,inputSchema:{...definition.inputSchema,
+  properties:{...definition.inputSchema.properties,cwd:{type:'string',description:'Choose an open project directory when more than one is available.'}}}
+}));
+export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionRef;signal?:AbortSignal;localAgy?:true}={}){
  const id=msg?.id??null;
  const error=(code:number,message:string)=>({jsonrpc:'2.0',id,error:{code,message}});
  if(msg?.jsonrpc!=='2.0'||typeof msg.method!=='string')return error(-32600,'Invalid request');
@@ -27,7 +35,7 @@ export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionR
  let result:unknown;
  if(msg.method==='initialize')result={protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'orchestrator',version:'1'}};
  else if(msg.method==='ping')result={};
- else if(msg.method==='tools/list')result={tools};
+ else if(msg.method==='tools/list')result={tools:context.localAgy?localTools:tools};
  else if(msg.method==='tools/call'){
  const a=msg.params?.arguments??{},name=msg.params?.name;
  const records=()=>host.list(context.from?{cwd:context.from.cwd}:{}).records.filter(r=>!context.from||(r.from.agent===context.from.agent&&r.from.sessionId===context.from.sessionId));
@@ -36,8 +44,10 @@ export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionR
  if(name==='list_workers')data=records();
  else if(name==='dispatch_worker'){
  if(!context.from)throw Error('Coordinator session is required');
- const r=await host.dispatch({...a,from:context.from,to:{cwd:context.from.cwd,agent:a.targetAgent,sessionId:a.sessionId}},true);
- data={dispatchId:r.id,workerSessionId:r.to.sessionId,status:r.status};
+  const body={...a,from:context.from,to:{cwd:context.from.cwd,agent:a.targetAgent,sessionId:a.sessionId}};
+  if(context.localAgy&&!host.dispatchLocal)throw Error('Local AGY orchestration is unavailable');
+  const r=context.localAgy?await host.dispatchLocal!(body):await host.dispatch(body,true);
+ data={dispatchId:r.id,workerId:r.workerId,workerSessionId:r.to.sessionId,status:r.status};
  }else if(name==='wait_workers'){
  if(a.dispatchIds!==undefined&&(!Array.isArray(a.dispatchIds)||!a.dispatchIds.every((v:unknown)=>typeof v==='string')))throw Error('Invalid dispatchIds');
  const timeout=a.timeoutMs??60000;if(!Number.isInteger(timeout)||timeout<0)throw Error('Invalid timeout');
@@ -57,12 +67,45 @@ export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionR
  }else return error(-32601,'Method not found');
  return {jsonrpc:'2.0',id,result};
 }
-export async function runMcpStdio(handle:(msg:any)=>Promise<unknown>){
+
+export function recoverAgyCaller(host:Host,message:any,cwd:string): SessionRef|undefined {
+ const name=message?.params?.name,args=message?.params?.arguments;
+ const id=name==='dispatch_worker'?args?.workerId??args?.resumeDispatchId:
+  name==='read_worker_status'||name==='interrupt_worker'?args?.dispatchId:undefined;
+ if(typeof id!=='string'||!id)return;
+ const record=host.list({cwd,id}).records[0];
+ if(record?.coordinator==='host'&&record.from.agent==='antigravity'&&record.to.agent==='codex')return record.from;
+}
+export type McpClientRequest=(method:string,params?:object)=>Promise<unknown>;
+export async function runMcpStdio(handle:(msg:any,request:McpClientRequest)=>Promise<unknown>){
  const pending=new Set<Promise<void>>();
+ const requests=new Map<string,(response?:{result?:unknown;error?:unknown})=>void>();
+ const request:McpClientRequest=(method,params={})=>new Promise((resolve,reject)=>{
+  const id=randomUUID();
+  const timer=setTimeout(()=>finish(),5000);
+  function finish(response?:{result?:unknown;error?:unknown}){
+   clearTimeout(timer);
+   requests.delete(id);
+   if(!response||response.error)reject(Error('MCP client did not answer '+method));
+   else resolve(response.result);
+  }
+  requests.set(id,finish);
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
+ });
  for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
  const task=(async()=>{
- let response;try{response=await handle(JSON.parse(line))}catch(e){response={jsonrpc:'2.0',id:null,error:{code:e instanceof SyntaxError?-32700:-32603,message:String(e)}}}
+   let response;
+   try{
+    const message=JSON.parse(line);
+    if(message?.jsonrpc==='2.0'&&!message.method&&typeof message.id==='string'){
+     requests.get(message.id)?.(message);
+     return;
+    }
+    response=await handle(message,request)
+   }catch(e){response={jsonrpc:'2.0',id:null,error:{code:e instanceof SyntaxError?-32700:-32603,message:String(e)}}}
  if(response!=null)process.stdout.write(JSON.stringify(response)+'\n');
  })();pending.add(task);void task.finally(()=>pending.delete(task));
- }await Promise.all(pending);
+ }
+ for(const finish of requests.values())finish();
+ await Promise.all(pending);
 }

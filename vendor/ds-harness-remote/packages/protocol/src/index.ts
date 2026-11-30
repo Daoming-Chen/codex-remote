@@ -264,6 +264,7 @@ export const rpcMethods = [
   'loopback.call',
   'fileviewer.call',
   'codex.app.call',
+  'orchestrator.call',
   'codex.app.respond',
   'codex.app.stream.open',
   'codex.app.stream.close',

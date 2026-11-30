@@ -80,6 +80,11 @@ export interface HostRemoteStatus {
 const CODEX_STARTUP_GRACE_MS = 1_500
 
 export class HostPluginRuntime {
+  private orchestrator?: (params: unknown) => Promise<unknown>
+
+  setOrchestrator(handler: (params: unknown) => Promise<unknown>): void {
+    this.orchestrator = handler
+  }
   readonly connections: ConnectionController
   private readonly terminalOwners = new Map<string, string>()
   private readonly uploadBudget = new WorkspaceUploadBudget()
@@ -288,6 +293,7 @@ export class HostPluginRuntime {
           context.connectionId,
           event => send(createEvent('attention.follow.event', event)),
         ),
+        this.orchestrator,
       )
     }, this.logger)
     if (config.serverUrl !== undefined) {
@@ -684,6 +690,7 @@ export class HostPluginRuntime {
     if (this.localGateway?.supportsCarrier && this.terminalEnabled) capabilities.push('harness.terminal.v1')
     if (this.fileViewerHost?.() !== undefined) capabilities.push('fileviewer.read.v1')
     if (this.pluginRoutes?.() !== undefined) capabilities.push('plugin.route.v1')
+    if (this.orchestrator !== undefined) capabilities.push('codexremote.orchestrator.v1')
     if (this.codex.isAvailable()) capabilities.push('codex.appserver.v1', 'codex.appserver.transfer.v1')
     // Protocol support is stable during background warmup; workspaceTypes reports readiness.
     if (this.acp.enabledBackends().length > 0) {

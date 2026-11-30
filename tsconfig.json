@@ -21,6 +21,8 @@
     "apps/host-daemon/src/config.ts",
     "apps/host-daemon/src/standalone-gateway.ts",
     "apps/host-daemon/src/identity-copy.ts",
+    "apps/host-daemon/src/orchestrator-codex.ts",
+    "apps/host-daemon/src/orchestrator-ipc.ts",
     "apps/workbench/src/**/*.tsx",
     "scripts/build.ts",
     "apps/workbench/offline/reconnect.ts",

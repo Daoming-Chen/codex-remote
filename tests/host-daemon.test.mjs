@@ -244,6 +244,8 @@ async function loadRuntimeFixture(directory) {
         export { resolveConfig } from '${vendor}/plugin/src/config.ts'
         export { CodexRemoteDomain } from '${vendor}/plugin/src/codex/domain.ts'
         export { createRpcRequest } from '${vendor}/protocol/src/index.ts'
+        export { createOrchestrator } from './packages/orchestrator/src/coordinator.ts'
+        export { createHostOrchestratorRpc } from './apps/host-daemon/src/orchestrator-remote.ts'
       `,
     },
   })
@@ -344,6 +346,35 @@ test('offline runtime advertises the carrier and reads Codex workspace files on 
     assert.equal(unsupported.ok, false)
     assert.equal(unsupported.error.code, 'gateway/invocation-unavailable')
   } finally {
+    await runtime.close()
+  }
+})
+
+test('authorized Remote peer reads and controls the same dispatches accepted by Host local AGY', async t => {
+  const directory=await tempDir(t)
+  const {HostPluginRuntime,IdentityStore,SafeLogger,resolveConfig,createRpcRequest,createOrchestrator,createHostOrchestratorRpc}=await loadRuntimeFixture(directory)
+  const identities=new IdentityStore({directory:join(directory,'identity'),role:'host'})
+  const runtime=new HostPluginRuntime(resolveConfig({codex:{enabled:false}},{}),identities,new SafeLogger({},'error'),createStandaloneCodexGateway())
+  const engine=await createOrchestrator({stateDir:directory,workerSelection:'explicit',interval:0,
+    codexBridge:{},antigravity:async()=>{throw Error('unexpected ACP call')}})
+  const from={agent:'antigravity',sessionId:'local-agy-chat',cwd:directory}
+  const local=await engine.dispatchLocal({from,to:{agent:'codex'},objective:'Smoke',prompt:'Run a test'})
+  runtime.setOrchestrator(createHostOrchestratorRpc(()=>engine))
+  try {
+    await runtime.start()
+    const peer=fakePeer(createRpcRequest,runtime.currentIdentity().publicKey)
+    await identities.trustPeer({deviceId:peer.peerDeviceId,name:'Test phone',platform:'android',publicKey:peer.peerIdentityKey})
+    await runtime.acceptAuthenticatedPeer(peer)
+    assert.ok((await peer.rpc('harness.transport.describe',{})).capabilities.includes('codexremote.orchestrator.v1'))
+    const call=(action,body)=>peer.rpc('orchestrator.call',{action,body})
+    const snapshot=await call('list',{})
+    assert.equal(snapshot.records[0].workerId,local.workerId)
+    assert.equal(snapshot.records[0].coordinator,'host')
+    const stopped=await call('interrupt',{id:local.id})
+    assert.equal(stopped.status,'stopped')
+    assert.equal(engine.list({id:local.id}).records[0].status,'stopped')
+  } finally {
+    await engine.close()
     await runtime.close()
   }
 })

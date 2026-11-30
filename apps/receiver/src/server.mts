@@ -1,4 +1,4 @@
-import { createOrchestrator, workspaceKey, handleMcpJsonRpc } from './orchestrator.mjs';
+import { createOrchestrator, workspaceKey, createReceiverOrchestrationRoute } from './orchestrator.mjs';
 import { renderWorkbenchPage } from './workbench-page.mjs';
 import { createAntigravity, validImages } from './antigravity.mjs';
 import { createDeviceDirectory, deviceDirectoryError, deviceNameEvent } from './device-directory.mjs';
@@ -31,7 +31,7 @@ const deviceScope=deviceId?createHash('sha256').update(deviceId).digest('hex'):'
 if(deviceId)bindReceiverDevice(deviceId);
 const stateRoot=new URL('./state/',import.meta.url);
 const stateDir=deviceScope?new URL('devices/'+deviceScope+'/',stateRoot):stateRoot;
-let orchestrator;
+let orchestrator, orchestrationRoute;
 const activeSessionStatuses=new Set(['running','waiting_approval','waiting_question']);
 const validSessionStatuses=new Set(['running','waiting_approval','waiting_question','completed','failed','cancelled']);
 const sessionStatuses=new Map();
@@ -143,7 +143,7 @@ function monitorSessionStatuses(){
     }
   })().finally(()=>{sessionMonitor=null;if(directoryListeners.size)monitorSessionStatuses()})
 }
-const observeTurn=(agent,job)=>orchestrator?.observe(agent,job).catch(error=>console.error('Orchestrator observation failed:',error.message));
+const observeTurn=(agent,job)=>(orchestrationRoute??orchestrator)?.observe(agent,job).catch(error=>console.error('Orchestrator observation failed:',error.message));
 const antigravity=createAntigravity(openRemote,stateDir,job=>observeTurn('antigravity',job),update=>emitSessionStatus(update));
 await mkdir(stateDir,{recursive:true});
 const cliTokenFile=new URL('orchestrator.token',stateRoot);
@@ -1461,12 +1461,28 @@ async function codexStatus(id) {
 
 const orchestrationListeners=new Set();
 function orchestrationFrame(type,data){return 'event: '+type+'\ndata: '+JSON.stringify(data)+'\n\n'}
+function publishOrchestration(type,data){
+  const frame=orchestrationFrame(type,data);
+  for(const res of orchestrationListeners){if(res.writableNeedDrain)res.end();else res.write(frame)}
+}
+let orchestrationTimer, orchestrationSnapshot;
+function monitorOrchestration(){
+  if(orchestrationTimer||!orchestrationListeners.size)return;
+  orchestrationTimer=setTimeout(async()=>{
+    try{
+      const snapshot=await orchestrationRoute.snapshot(),signature=JSON.stringify(snapshot);
+      if(signature!==orchestrationSnapshot){
+        orchestrationSnapshot=signature;
+        publishOrchestration('snapshot',snapshot)
+      }
+    }catch{/* Connection retry retains the last displayed Host ledger. */}
+    finally{orchestrationTimer=undefined;monitorOrchestration()}
+  },1250);
+  orchestrationTimer.unref()
+}
 if(deviceId)orchestrator=await createOrchestrator({
   antigravity,stateDir,
-  onEvent(type,data){
-    const frame=orchestrationFrame(type,data);
-    for(const res of orchestrationListeners){if(res.writableNeedDrain)res.end();else res.write(frame)}
-  },
+  onEvent:publishOrchestration,
   codexBridge:{
     async sessions({cwd}){
       const first=await firstDirectoryPage();
@@ -1530,6 +1546,7 @@ if(deviceId)orchestrator=await createOrchestrator({
     }
   }
 });
+if(orchestrator)orchestrationRoute=await createReceiverOrchestrationRoute(orchestrator,openRemote,stateDir);
 export async function handleRequest(req,res,deviceName='所选设备'){
   const json=(code,value)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value))};
   try{
@@ -1565,15 +1582,16 @@ export async function handleRequest(req,res,deviceName='所选设备'){
         return res.end(await readFile(new URL('devices.html',import.meta.url)))
       }
     }
-    if(orchestrator&&req.url==='/api/orchestrator/events'&&req.method==='GET'){
+    if(orchestrationRoute&&req.url==='/api/orchestrator/events'&&req.method==='GET'){
       if(req.headers['sec-fetch-site']!=='same-origin')return json(403,{error:'无效订阅'});
       res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store','X-Accel-Buffering':'no'});
-      res.write(orchestrationFrame('snapshot',orchestrator.list()));
+      res.write(orchestrationFrame('snapshot',orchestrationRoute.cachedSnapshot()));
       orchestrationListeners.add(res);
+      monitorOrchestration();
       const heartbeat=setInterval(()=>res.write(': heartbeat\n\n'),15000);
       res.once('close',()=>{clearInterval(heartbeat);orchestrationListeners.delete(res)});return
     }
-    if(orchestrator&&req.method==='POST'&&req.url.startsWith('/api/orchestrator/')){
+    if(orchestrationRoute&&req.method==='POST'&&req.url.startsWith('/api/orchestrator/')){
       const action=req.url.slice('/api/orchestrator/'.length);
       const cli=await authorizedCli(req,action);
       if((!cli&&req.headers.origin!==origin)||req.headers['content-type']!=='application/json')return json(403,{error:'无效请求来源'});
@@ -1583,12 +1601,10 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       if(action==='mcp'){
         if(!cli)return json(403,{error:'需要本机 Bearer 凭据'});
         const abort=new AbortController();res.once('close',()=>abort.abort());
-        return json(200,await handleMcpJsonRpc(orchestrator,body,{from:body.params?._meta?.from,signal:abort.signal}))
+        return json(200,await orchestrationRoute.request(action,body,cli,abort.signal))
       }
-      if(action==='interrupt')return json(200,await orchestrator.interrupt(body.id,body));
-      if(action==='list')return json(200,{...orchestrator.list(body),...(body.cwd?{sessions:await orchestrator.sessions(body.cwd)}:{})});
-      if(!['dispatch','approve','cancel','policy'].includes(action))return json(404,{error:'未知调度操作'});
-      return json(200,await orchestrator[action](body,cli))
+      if(!['interrupt','list','dispatch','approve','cancel','policy'].includes(action))return json(404,{error:'未知调度操作'});
+      return json(200,await orchestrationRoute.request(action,body,cli))
     }
     if(deviceId&&req.method==='POST'&&req.url.startsWith('/api/antigravity/')){
       if(req.headers.origin!==origin||req.headers['content-type']!=='application/json')return json(403,{error:'无效请求来源'});

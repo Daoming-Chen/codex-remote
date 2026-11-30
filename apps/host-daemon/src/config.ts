@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
+import {validCodexWorkerSettings,type CodexWorkerSettings} from '../../../packages/protocol/orchestration.ts'
 
 interface AcpCommand {
   enabled?: boolean
@@ -18,7 +19,7 @@ export interface HostDaemonConfig {
   logLevel: 'debug' | 'info' | 'warn' | 'error'
   forceRelay: boolean
   detachedApprovalGraceSec: number
-  codex: { enabled: boolean; binary?: string }
+  codex: { enabled: boolean; binary?: string; workerDefaults?: CodexWorkerSettings }
   antigravity: AcpCommand & { enabled: boolean }
   acpBackends: AcpBackend[]
   loopback: { ports: number[] }
@@ -137,6 +138,8 @@ export async function loadHostDaemonConfig(configPath: string): Promise<HostDaem
     invalid('serverUrl', 'an HTTP or HTTPS origin without credentials, path, query, or fragment')
   }
   const codex = object(cfg.codex === undefined ? {} : cfg.codex, 'codex')
+  const workerDefaults=codex.workerDefaults
+  if(workerDefaults!==undefined&&!validCodexWorkerSettings(workerDefaults))invalid('codex.workerDefaults','Codex worker model, effort, and service tier settings')
   const antigravity = acpCommand(object(cfg.antigravity === undefined ? {} : cfg.antigravity, 'antigravity'), 'antigravity')
   const terminal = object(cfg.terminal === undefined ? {} : cfg.terminal, 'terminal')
   const loopback = object(cfg.loopback === undefined ? {} : cfg.loopback, 'loopback')
@@ -160,6 +163,7 @@ export async function loadHostDaemonConfig(configPath: string): Promise<HostDaem
     codex: {
       enabled: boolean(codex.enabled, 'codex.enabled') ?? defaults.codex.enabled,
       ...optional('binary', string(codex.binary, 'codex.binary')),
+      ...optional('workerDefaults', workerDefaults),
     },
     antigravity: { ...antigravity, enabled: antigravity.enabled ?? defaults.antigravity.enabled },
     acpBackends,

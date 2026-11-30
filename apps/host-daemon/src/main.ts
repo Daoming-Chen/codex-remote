@@ -13,13 +13,19 @@ import { HostPluginRuntime } from '../../../vendor/ds-harness-remote/packages/pl
 import { ensureConfigFile, HostConfigError, loadHostDaemonConfig, toResolvedPluginConfigInput, type HostDaemonConfig } from './config.ts'
 import { IdentityImportError, importDshIdentity } from './identity-copy.ts'
 import { createStandaloneCodexGateway } from './standalone-gateway.ts'
+import { createOrchestrator } from '../../../packages/orchestrator/src/coordinator.ts'
+import { createHostCodexBridge } from './orchestrator-codex.ts'
+import { listenForOrchestrator, runAgyMcp } from './orchestrator-ipc.ts'
+import { createHostAntigravity, createHostOrchestratorRpc } from './orchestrator-remote.ts'
 
 const defaultConfigPath = join(import.meta.dirname, 'config.json')
 const help = `Standalone Remote Host
 
 Usage: npm run host -- [command] [--config <path>]
 
-  start [--allow-unauthorized]      Start the Host (default command)
+  start [--allow-unauthorized|--local-only]
+                                    Start the Host (default command)
+  mcp                               Serve AGY MCP over stdio using the running Host
   import-dsh-identity [--from <dir>] [--force]
                                     Copy an existing DeepSeek Harness Host identity
   status                            Read local identity and authorization status
@@ -40,6 +46,7 @@ function parseCommand() {
       from: { type: 'string' },
       force: { type: 'boolean' },
       'allow-unauthorized': { type: 'boolean' },
+      'local-only': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -90,21 +97,24 @@ async function runHost(
   resolved: ReturnType<typeof pluginConfig>,
   identities: IdentityStore,
   allowUnauthorized: boolean,
+  localOnly: boolean,
 ) {
-  const [hasIdentity, hasKey, hasCredentials] = await Promise.all(
-    ['device.json', 'device.key', 'server-credentials.json'].map(name => regularLocalFile(join(identities.directory, name))),
-  )
-  if ((!hasIdentity || !hasKey || !hasCredentials) && !allowUnauthorized) throw new CommandError(authorizationHelp)
-  if (hasIdentity && hasKey && hasCredentials && !allowUnauthorized) {
-    let authorized
-    try {
-      const identity = await identities.loadExisting()
-      authorized = identity && await new ServerCredentialStore(identities.directory).load(cfg.serverUrl, identity.deviceId)
-    } catch {
-      // Keep parser messages and credential contents out of CLI output.
-      throw new CommandError(authorizationHelp)
+  if (!localOnly) {
+    const files = await Promise.all(
+      ['device.json', 'device.key', 'server-credentials.json'].map(name => regularLocalFile(join(identities.directory, name))),
+    )
+    if (!allowUnauthorized) {
+      if (files.some(found => !found)) throw new CommandError(authorizationHelp)
+      let authorized
+      try {
+        const identity = await identities.loadExisting()
+        authorized = identity && await new ServerCredentialStore(identities.directory).load(cfg.serverUrl, identity.deviceId)
+      } catch {
+        // Keep parser messages and credential contents out of CLI output.
+        throw new CommandError(authorizationHelp)
+      }
+      if (!authorized) throw new CommandError(authorizationHelp)
     }
-    if (!authorized) throw new CommandError(authorizationHelp)
   }
 
   // Runtime fields can contain upstream diagnostics. Emit the event text only.
@@ -116,6 +126,10 @@ async function runHost(
     error: line => console.error(eventText(line)),
   }, cfg.logLevel)
   const runtime = new HostPluginRuntime(resolved, identities, logger, createStandaloneCodexGateway())
+  let orchestrator: Awaited<ReturnType<typeof createOrchestrator>> | undefined
+  let codexBridge: Awaited<ReturnType<typeof createHostCodexBridge>> | undefined
+  runtime.setOrchestrator(createHostOrchestratorRpc(()=>orchestrator))
+  const ipc = await listenForOrchestrator(cfg.dataDir, () => orchestrator)
   let stop!: () => void
   const stopped = new Promise<void>(done => { stop = done })
   process.on('SIGINT', stop)
@@ -123,15 +137,25 @@ async function runHost(
   let timer: ReturnType<typeof setInterval> | undefined
   try {
     await runtime.start()
+    codexBridge = await createHostCodexBridge(runtime, cfg.dataDir)
+    orchestrator = await createOrchestrator({
+      codexBridge,
+      stateDir: cfg.dataDir,
+      workerSelection: 'explicit',
+      localCodexDefaults: cfg.codex.workerDefaults??{model:'gpt-6.2-sol',effort:'medium',serviceTier:'ultrafast'},
+      antigravity: createHostAntigravity(runtime,pathToFileURL(join(cfg.dataDir,'orchestrator')+'/')),
+    })
     const { deviceId, fingerprint } = runtime.currentIdentity()
     print({
       host: 'Standalone Remote Host',
       deviceName: cfg.deviceName,
       deviceId,
       fingerprint,
-      serverUrl: cfg.serverUrl,
+      serverUrl: localOnly ? null : cfg.serverUrl,
       dataDir: cfg.dataDir,
       codex: cfg.codex.enabled,
+      codexState: runtime.codexStatus().state,
+      ...(runtime.codexStatus().error ? {codexStartupCode:runtime.codexStatus().error} : {}),
       antigravity: cfg.antigravity.enabled,
       loopbackPorts: cfg.loopback.ports,
     })
@@ -149,6 +173,9 @@ async function runHost(
     timer = setInterval(report, 2_000)
     await stopped
   } finally {
+    await ipc.close()
+    await orchestrator?.close()
+    await codexBridge?.close()
     clearInterval(timer)
     try {
       await runtime.close()
@@ -192,11 +219,12 @@ async function main(): Promise<number> {
     console.log(help)
     return 0
   }
-  if (!['start', 'init-config', 'import-dsh-identity', 'status', 'login', 'reset-identity'].includes(command) ||
+  if (!['start', 'mcp', 'init-config', 'import-dsh-identity', 'status', 'login', 'reset-identity'].includes(command) ||
       (command === 'login' ? args.length > 1 : args.length > 0) ||
       (values.force && command !== 'init-config' && command !== 'import-dsh-identity') ||
       (values.from !== undefined && command !== 'import-dsh-identity') ||
-      (values['allow-unauthorized'] && command !== 'start') || values.config === '' || values.from === '') {
+      ((values['allow-unauthorized'] || values['local-only']) && command !== 'start') ||
+      (values['allow-unauthorized'] && values['local-only']) || values.config === '' || values.from === '') {
     throw new CommandError('Invalid command arguments. Run with --help.')
   }
   const configPath = values.config === undefined ? defaultConfigPath : resolve(values.config)
@@ -205,10 +233,14 @@ async function main(): Promise<number> {
     print({ configWritten: configPath })
     return 0
   }
-  if (values.config === undefined && command !== 'status' && await ensureConfigFile(configPath)) {
+  if (values.config === undefined && command !== 'status' && command !== 'mcp' && await ensureConfigFile(configPath)) {
     print({ configWritten: configPath })
   }
   const cfg = await loadHostDaemonConfig(configPath)
+  if (command === 'mcp') {
+    await runAgyMcp(cfg.dataDir)
+    return 0
+  }
   const hostDir = serverStorageDirectory(cfg.dataDir, cfg.serverUrl, 'host')
   if (command === 'import-dsh-identity') {
     const summary = await importDshIdentity({
@@ -257,7 +289,10 @@ async function main(): Promise<number> {
     if (code !== 0) console.error('Host login failed. Check the configured server and run npm run host -- login list to verify providers.')
     return code
   }
-  await runHost(cfg, resolved, identities, values['allow-unauthorized'] === true)
+  const localOnly = values['local-only'] === true
+  await runHost(cfg, localOnly ? {...resolved,serverUrl:undefined} : resolved,
+    localOnly ? new IdentityStore({directory:join(cfg.dataDir,'local-identity'),role:'host'}) : identities,
+    values['allow-unauthorized'] === true,localOnly)
   return 0
 }
 

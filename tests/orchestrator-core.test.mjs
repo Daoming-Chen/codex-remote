@@ -4,6 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
 import {
   normalizeWritePaths,
   hasWritePathOverlap,
@@ -13,8 +14,36 @@ import {
   routeHostRpc,
 } from '../packages/orchestrator/src/index.ts';
 import {createOrchestrator} from '../apps/receiver/src/orchestrator.mts';
+import {forwardAgyMcp} from '../packages/orchestrator/src/agy-mcp.ts';
+import {recoverAgyCaller} from '../packages/orchestrator/src/mcp-server.ts';
 
 const cwd='C:\\Repo',from={agent:'antigravity',cwd,sessionId:'coord-session'};
+
+test('local AGY tools derive their caller and workspace from MCP metadata and roots',async()=>{
+  const project=join(tmpdir(),'project one');
+  const other=join(tmpdir(),'project two');
+  const frame={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_workers',arguments:{},
+    _meta:{'antigravity.google/conversation_id':'actual-chat',from:{agent:'antigravity',sessionId:'other-chat'}}}};
+  const client=(...paths)=>async method=>{
+    assert.equal(method,'roots/list');
+    return {roots:paths.map(path=>({uri:pathToFileURL(path).href}))};
+  };
+  const invoke=async(message,source)=>{
+    assert.equal(message.params._meta,undefined);
+    return source;
+  };
+  assert.deepEqual(await forwardAgyMcp(frame,client(project),invoke),{agent:'antigravity',sessionId:'actual-chat',cwd:project});
+  assert.equal((await forwardAgyMcp(frame,client(project,other),invoke)).result.isError,true);
+  frame.params.arguments={cwd:other};
+  assert.equal((await forwardAgyMcp(frame,client(project,other),invoke)).cwd,other);
+  assert.equal((await forwardAgyMcp(frame,client(project),invoke)).result.isError,true);
+  const id=randomUUID();
+  const missing={...frame,params:{name:'dispatch_worker',arguments:{workerId:id}}};
+  const host={list:filter=>({records:filter.id===id&&filter.cwd===project?[{coordinator:'host',from:{...from,cwd:project},to:{agent:'codex'}}]:[]})};
+  const recover=async(message,source,recoveryCwd)=>source??recoverAgyCaller(host,message,recoveryCwd);
+  assert.deepEqual(await forwardAgyMcp(missing,client(project),recover),{...from,cwd:project});
+  assert.equal(await forwardAgyMcp(missing,client(other),recover),undefined);
+});
 
 async function makeOrchestrator(t,overrides={}){
   const stateDir=await mkdtemp(join(tmpdir(),'orchestrator-core-'));

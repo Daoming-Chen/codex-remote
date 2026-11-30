@@ -9,6 +9,21 @@ export interface SessionRef {
 export type DispatchStatus = 'awaiting_confirm' | 'queued' | 'running' | 'waiting_approval'
   | 'returning' | 'done' | 'stopped' | 'failed' | 'rejected';
 export type CodexDispatchPermission = 'danger-full-access' | 'auto-review' | 'host-default' | 'ask';
+export const codexEfforts = ['none','minimal','low','medium','high','xhigh','max','ultra'] as const;
+export const codexServiceTiers = ['default','priority','ultrafast'] as const;
+export interface CodexWorkerSettings {
+  model?: string;
+  effort?: typeof codexEfforts[number];
+  serviceTier?: typeof codexServiceTiers[number];
+}
+export function validCodexWorkerSettings(value: unknown): value is CodexWorkerSettings {
+  if(!value||typeof value!=='object'||Array.isArray(value))return false;
+  const {model,effort,serviceTier}=value as CodexWorkerSettings;
+  return Object.keys(value).every(key=>['model','effort','serviceTier'].includes(key))&&
+    (model===undefined||typeof model==='string'&&!!model.trim()&&model.length<=128)&&
+    (effort===undefined||codexEfforts.includes(effort))&&
+    (serviceTier===undefined||codexServiceTiers.includes(serviceTier));
+}
 export interface DispatchPolicy {
   maxThreads?: number;
   maxDepth?: number;
@@ -20,6 +35,9 @@ export interface DispatchPolicy {
   codexPermission: CodexDispatchPermission;
 }
 export interface DispatchRequest {
+  codexSettings?: CodexWorkerSettings;
+  workerId?: string;
+  resumeDispatchId?: string;
   writePaths?: string[];
   useGoal?: boolean;
   tokenBudget?: number|null;
@@ -37,8 +55,9 @@ export interface DispatchRequest {
   autoReturn?: boolean;
   parentDispatchId?: string | null;
 }
-export interface DispatchRecord extends Omit<DispatchRequest, 'autoReturn'> {
+export interface DispatchRecord extends Omit<DispatchRequest, 'autoReturn'|'resumeDispatchId'> {
   id: string;
+  coordinator?: 'host';
   chainId: string;
   hop: number;
   autoReturn: boolean;
@@ -103,7 +122,7 @@ export interface AgentRuntimeAdapter {
   sessions(target: Pick<SessionRef,'cwd'>): Promise<SessionRef[]>;
   startTurn(input: Omit<SessionRef,'sessionId'> & {sessionId?: string | null; id: string; prompt: string;
     mode?: string; model?: string; effort?: string; serviceTier?: string; sandbox?: string; approvalPolicy?: string;
-    queue: boolean}): Promise<unknown>;
+    queue: boolean; allowProjectRegistration?: true}): Promise<unknown>;
   setGoal?(session:string,objective:string,budget?:number|null):Promise<unknown>;
   steerTurn?(id:string,prompt:string):Promise<unknown>;
   getTurnStatus(id: string): Promise<RuntimeTurn>;

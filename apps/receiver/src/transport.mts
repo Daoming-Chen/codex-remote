@@ -290,6 +290,13 @@ try {
  const context={runtime,connectionId:randomUUID(),deviceId:target.deviceId,deviceName:target.name,
    antigravity:new AgentAcpClient(remote.client,remote.features.acpModelLoadsSession?['agent.acp.antigravity.model-load.v1']:[]),
    probe:(timeout=6000)=>remote.client.rpc('harness.transport.describe',{},AbortSignal.timeout(timeout)),
+    orchestratorCall:(action,body={})=>remote.client.rpc('orchestrator.call',{action,body},AbortSignal.timeout(65000),65000)
+      .catch(error=>{
+        const status=/^ORCHESTRATOR_(400|404|409)$/.exec(error.code||'');
+        if(status)error.httpStatus=Number(status[1]);
+        else if(error.code==='ORCHESTRATOR_STARTING')error.httpStatus=503;
+        throw error
+      }),
    followAttention:attention.follow,
    startAttention:attention.start,
    getAttentionItems:attention.items,

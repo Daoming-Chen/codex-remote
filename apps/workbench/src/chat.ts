@@ -28,19 +28,35 @@ function dispatchButton(label,run){
   b.onclick=async()=>{b.disabled=true;try{await run()}catch(e){toast(e.message)}finally{b.disabled=false}};
   return b
 }
-function dispatchComposer(chat,text=''){
-  const from=sessionRef(chat);
+function dispatchComposer(chat,text='',previous?:OrchestrationRecord){
+  const from=previous?.from??sessionRef(chat);
   if(!from.sessionId||!from.cwd){toast('请先在项目中开始会话');return}
-  const body=modal('派给另一助手'),agent=from.agent==='codex'?'antigravity':'codex';
+  const body=modal(previous?'继续派单':'派给另一助手'),agent=from.agent==='codex'?'antigravity':'codex';
   const label=element('label','preference-label','交给 '+(agent==='codex'?'Codex':'AGY')+' 的任务');
   const field=element('textarea','field');field.rows=5;field.value=text;field.id='dispatch-prompt';label.htmlFor=field.id;
+  const goal=element('input');goal.type='checkbox';
+  const goalLabel=element('label','preference-label');goalLabel.append(goal,document.createTextNode(' 使用 Codex Goal'));
+  let request;
   const submit=dispatchButton('发起委派',async()=>{
     const prompt=field.value.trim();
     if(!prompt){field.focus();return}
-    const record=await orchestratorApi('dispatch',{from,to:{agent,cwd:from.cwd,projectId:from.projectId},objective:prompt.split('\n')[0].slice(0,160),prompt,autoReturn:true});
+    const signature=JSON.stringify([prompt,goal.checked]);
+    if(request?.signature!==signature)request={signature,id:crypto.randomUUID()};
+    const record=await orchestratorApi('dispatch',{from,to:{agent,cwd:from.cwd,projectId:from.projectId},
+      ...(agent==='codex'?{useGoal:goal.checked}:{}),...(previous?.workerId?{workerId:previous.workerId}:{}),
+      objective:prompt.split('\n')[0].slice(0,160),prompt,autoReturn:true,operationId:request.id});
     receiveDispatch(record);closeDialog()
   });
-  body.append(label,field,submit);field.focus()
+  body.append(label,field);if(agent==='codex')body.append(goalLabel);body.append(submit);field.focus()
+}
+function dispatchSteer(record:OrchestrationRecord){
+  const body=modal('补充要求'),field=element('textarea','field');
+  field.rows=4;field.setAttribute('aria-label','补充要求');
+  body.append(field,dispatchButton('发送给 worker',async()=>{
+    const redirectPrompt=field.value.trim();
+    if(!redirectPrompt){field.focus();return}
+    receiveDispatch(await orchestratorApi('interrupt',{id:record.id,mode:'steer',redirectPrompt}));closeDialog()
+  }));field.focus()
 }
 function delegateButton(chat,text=''){
   return btn('派给另一助手','share',()=>dispatchComposer(chat,text))
@@ -48,7 +64,7 @@ function delegateButton(chat,text=''){
 function openDispatchSession(r,source=false){
   const ref=source?r.from:r.to;if(!ref.sessionId)return;
   const chat=materializeWorkspaceChat(dispatchChatItem(ref));
-  if(!source&&ref.agent==='antigravity'&&r.targetJobId&&!r.returnJobId&&!dispatchEnded(r)&&r.status!=='queued'&&!chat.pending){
+  if(!source&&r.coordinator!=='host'&&ref.agent==='antigravity'&&r.targetJobId&&!r.returnJobId&&!dispatchEnded(r)&&r.status!=='queued'&&!chat.pending){
     chat.pending=r.targetJobId;void poll(chat)
   }
   $('layout').classList.remove('drawer');
@@ -121,6 +137,8 @@ function renderSessionDispatches(root,chat,visible=null){
         dispatchButton('拒绝',()=>decide('reject',r.approval?.token)))
     }
     if(r.to.sessionId)actions.append(dispatchButton('在右侧查看',()=>openDispatchSession(r)));
+    if(r.workerId&&r.to.sessionId&&dispatchEnded(r))actions.append(dispatchButton('继续派单',()=>dispatchComposer(chat,'',r)));
+    if(r.workerId&&r.status==='running'&&!r.cancelRequested&&!r.returnJobId)actions.append(dispatchButton('补充要求',()=>dispatchSteer(r)));
     if(activeChains.has(r.chainId))actions.append(dispatchButton('停止整条调度',async()=>receiveDispatch(await orchestratorApi('cancel',{id:r.id}))));
     if(r.summary){
       const details=element('details');details.append(element('summary','',r.status==='failed'?'失败原因':'执行结果'),element('pre','',r.summary));card.append(details)
@@ -142,7 +160,7 @@ function followVisibleDispatch(r){
   if(!id||!ref.sessionId||!(returning?r.returnStarted:['running','waiting_approval'].includes(r.status)))return;
   const item=dispatchChatItem(ref),chat=[current(),visibleSideChat?.chat].find(c=>c&&matchesActivityChat(c,item));
   if(!chat||chat.pending||chat.parent===id)return;
-  if(ref.agent==='antigravity'){chat.pending=id;void poll(chat)}
+  if(ref.agent==='antigravity'&&r.coordinator!=='host'){chat.pending=id;void poll(chat)}
   else if(chat===current())void refreshCurrentHistory(chat);
   else void visibleSideChat?.refreshHistory()
 }

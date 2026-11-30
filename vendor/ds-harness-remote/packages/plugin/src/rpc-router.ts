@@ -80,6 +80,7 @@ const apiMethods = new Set([
   'loopback.call',
   'fileviewer.call',
   'codex.app.call',
+  'orchestrator.call',
   'codex.app.respond',
   'codex.app.stream.open',
   'codex.app.stream.close',
@@ -152,6 +153,7 @@ export class RpcRouter {
     private readonly sameLinkIpv6Endpoints?: AuthenticatedPeerChannel['sameLinkIpv6Endpoints'],
     private readonly workspaceGit?: WorkspaceGitHost,
     private readonly attention?: AttentionPeerRoute,
+    private readonly orchestrator?: (params: unknown) => Promise<unknown>,
   ) {}
 
   async closePeerStreams(): Promise<void> {
@@ -307,6 +309,10 @@ export class RpcRouter {
         return this.fileViewer.call(params)
       }
       case 'codex.app.call': return this.requireCodex().call(params)
+      case 'orchestrator.call': {
+        if (!this.orchestrator) throw new RpcError('FEATURE_NOT_SUPPORTED', 'Host orchestration is unavailable.')
+        return this.orchestrator(params)
+      }
       case 'codex.app.respond': return this.requireCodex().respond(params)
       case 'codex.app.stream.open': return this.requireCodex().openStream(params)
       case 'codex.app.stream.close': return this.requireCodex().closeStream(params)

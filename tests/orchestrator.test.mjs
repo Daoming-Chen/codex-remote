@@ -4,6 +4,7 @@ import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {createReceiverOrchestrationRoute} from '../apps/receiver/src/orchestrator-route.mts';
 import {createAntigravity} from '../apps/receiver/src/antigravity.mts';
 import {randomUUID} from 'node:crypto';
 import {createOrchestrator} from '../apps/receiver/src/orchestrator.mts';
@@ -11,7 +12,7 @@ import {createOrchestrator} from '../apps/receiver/src/orchestrator.mts';
 const cwd='C:\\Repo',from={agent:'antigravity',cwd,sessionId:'source'};
 const request={from,to:{agent:'codex'},objective:'检查测试',prompt:'运行测试'};
 const block=agent=>'回复\n```orchestrator-dispatch\n'+JSON.stringify({toAgent:agent,objective:'review',prompt:'review'})+'\n```';
-async function fixture(t,goal={}) {
+async function fixture(t,goal={},options={}) {
   const stateDir=await mkdtemp(join(tmpdir(),'orchestrator-')),jobs=new Map(),starts=[],answers=[],events=[];
   let threads=[],busy=false,engine;
   function start(data,agent) {
@@ -26,7 +27,7 @@ async function fixture(t,goal={}) {
     if(!jobs.has(id))throw Object.assign(Error('missing'),{httpStatus:404});
     return jobs.get(id);
   }
-  const config={interval:0,stateDir,onEvent:(type,data)=>events.push({type,data}),
+  const config={interval:0,stateDir,onEvent:(type,data)=>events.push({type,data}),...options,
     codexBridge:{
       sessions:()=>threads,startTurn:data=>start(data,'codex'),getTurnStatus:status,
       cancelTurn:id=>{status(id).status='interrupted'},
@@ -169,6 +170,80 @@ test('Codex delegates use owned sessions scoped to the source and only open ordi
   await f.restart();
   assert.equal(await finish({}),first);
   assert.equal(await finish({from:{...from,sessionId:'different-source'}}),other);
+});
+
+test('explicit selection creates independent Codex workers and continues only the requested worker',async t=>{
+  const f=await fixture(t,{}, {workerSelection:'explicit'});await f.auto();
+  const submit=(body={})=>f.e.dispatch({...request,autoReturn:false,...body});
+  async function finish(dispatch) {
+    await f.e.tick();
+    const job=f.jobs.get(f.record(dispatch.id).targetJobId);
+    job.status='done';await f.e.tick();return job.session;
+  }
+  const first=await submit();
+  const firstSession=await finish(first);
+  const second=await submit();
+  assert.equal(first.workerId,first.id);
+  assert.equal(first.useGoal,false);
+  assert.equal(first.onBusy,'queue');
+  assert.notEqual(second.workerId,first.workerId);
+  assert.notEqual(await finish(second),firstSession);
+  await f.restart();
+  const next=await submit({workerId:first.workerId,operationId:'follow-up'});
+  assert.equal(next.workerId,first.workerId);
+  assert.equal(await finish(next),firstSession);
+  assert.equal((await submit({workerId:first.workerId,operationId:'follow-up'})).id,next.id);
+  const third=await submit({resumeDispatchId:next.id,useGoal:true});
+  assert.equal(third.workerId,first.workerId);
+  assert.equal(third.useGoal,true);
+  assert.equal(await finish(third),firstSession);
+  await assert.rejects(submit({from:{...from,sessionId:'different-source'},workerId:first.workerId}),{httpStatus:404});
+  await assert.rejects(submit({workerId:first.workerId,resumeDispatchId:next.id}),{httpStatus:400});
+});
+
+test('a local AGY coordinator can use a Codex worker without an ACP client for its chat',async t=>{
+  const f=await fixture(t,{}, {workerSelection:'explicit'});await f.auto();
+  const local={...request,from:{...from,sessionId:'local-chat'}};
+  const dispatch=await f.e.dispatchLocal(local);
+  assert.equal(dispatch.autoReturn,false);
+  await f.e.tick();
+  const job=f.jobs.get(f.record(dispatch.id).targetJobId);
+  assert.ok(job);
+  job.status='done';await f.e.tick();
+  assert.equal(f.record(dispatch.id).status,'done');
+  const remote=await f.e.dispatch(local);
+  await f.e.tick();
+  assert.equal(f.record(remote.id).status,'failed');
+  assert.match(f.record(remote.id).summary,/发起会话/);
+});
+
+test('Receiver retains old dispatch ownership and pins new dispatches to the Host ledger',async t=>{
+  const f=await fixture(t);await f.auto();
+  const old=await f.e.dispatch(request);
+  const stateDir=new URL('./',pathToFileURL(join(f.stateDir,'stub')));
+  let remote={orchestratorCall:async()=>{throw Object.assign(Error('old host'),{code:'METHOD_NOT_FOUND'})}};
+  let route=await createReceiverOrchestrationRoute(f.e,async()=>remote,stateDir);
+  assert.equal((await route.snapshot()).records[0].id,old.id);
+  const pending=await route.request('dispatch',{...request,operationId:'before-upgrade'});
+  const hostCalls=[];
+  const hostRecord={id:randomUUID(),coordinator:'host',createdAt:Date.now()};
+  remote={orchestratorCall:async(action,body)=>{
+    hostCalls.push([action,body]);
+    if(action==='list')return {...f.e.list({id:'none'}),records:[hostRecord]};
+    if(action==='dispatch')return hostRecord;
+    throw Error('unexpected Host dispatch mutation');
+  }};
+  assert.equal((await route.request('dispatch',request)).id,hostRecord.id);
+  assert.equal((await route.snapshot()).records.length,3);
+  assert.equal((await route.request('dispatch',{...request,operationId:'before-upgrade'})).id,pending.id);
+  assert.equal((await route.request('interrupt',{id:pending.id})).status,'stopped');
+  assert.deepEqual(hostCalls.map(([action])=>action),['list','dispatch','list']);
+  remote={orchestratorCall:async()=>{throw Object.assign(Error('lost acknowledgment'),{code:'TRANSPORT_CLOSED'})}};
+  await assert.rejects(route.request('dispatch',request),{code:'TRANSPORT_CLOSED'});
+  assert.equal(f.e.list().records.length,2);
+  route=await createReceiverOrchestrationRoute(f.e,async()=>({}),stateDir);
+  await assert.rejects(route.request('dispatch',request),{httpStatus:503});
+  assert.equal(f.e.list().records.length,2);
 });
 
 test('confirm, reject and stale approvals never launch extra turns',async t=>{
