@@ -339,3 +339,50 @@ test('rejects invalid policies, cross-project routing and prompts exceeding the 
   await assert.rejects(e.dispatch({...request,prompt:'文'.repeat(5334)}),{httpStatus:400});
   assert.equal(e.list().records.length,0);
 });
+
+test('local questions and terminal results reach the original AGY after the dispatch call ends',async t=>{
+  const messages=[];
+  const f=await fixture(t,{}, {workerSelection:'explicit',notifyAgy:async(target,text)=>{
+    messages.push({target,...JSON.parse(text)});
+  }});
+  const {id}=await f.e.dispatchLocal(request);
+  await f.e.tick();
+  const job=f.jobs.get(f.record(id).targetJobId);
+  Object.assign(job,{status:'done',answer:'[AGY_QUESTION]\nWhich target?'});
+  await f.e.tick();await f.restart();await f.e.tick();
+  assert.equal(messages[0].type,'question');
+  assert.equal(messages[0].target.sessionId,from.sessionId);
+  await assert.rejects(f.e.messageWorker(id,'wrong',{...from,sessionId:'other'}));
+  await f.e.messageWorker(id,'Build x64',from);
+  await f.e.tick();
+  assert.equal(f.starts.at(-1).sessionId,job.session);
+  assert.match(f.starts.at(-1).prompt,/Build x64/);
+  Object.assign(f.jobs.get(f.record(id).targetJobId),{status:'failed',error:'build failed'});
+  await f.e.tick();await f.restart();await f.e.tick();await f.e.tick();
+  assert.deepEqual(messages.map(m=>m.type),['question','failed']);
+  assert.equal(messages[1].text,'build failed');
+  assert.equal(f.record(id).status,'failed');
+});
+
+test('a successful local dispatch retains its result while AGY is offline',async t=>{
+  let online=false;
+  const deliveries=[];
+  const f=await fixture(t,{}, {workerSelection:'explicit',notifyAgy:async(target,text)=>{
+    if(!online)throw Error('offline');
+    deliveries.push({target,...JSON.parse(text)});
+  }});
+  const {id}=await f.e.dispatchLocal(request);
+  await f.e.tick();
+  Object.assign(f.jobs.get(f.record(id).targetJobId),{status:'done',answer:'success'});
+  await f.e.tick();await f.e.tick();
+  const original=f.record(id);
+  assert.equal(original.status,'done');
+  assert.equal(original.delivery.error,'offline');
+  online=true;
+  t.mock.timers.enable({apis:['Date'],now:original.delivery.retryAt+1});
+  await f.restart();await f.e.tick();await f.e.tick();
+  assert.equal(deliveries.length,1);
+  assert.equal(deliveries[0].messageId,original.delivery.id);
+  assert.equal(deliveries[0].target.sessionId,from.sessionId);
+  assert.equal(JSON.parse(deliveries[0].text).answer,'success');
+});

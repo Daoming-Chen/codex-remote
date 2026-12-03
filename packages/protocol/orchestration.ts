@@ -64,6 +64,10 @@ export interface DispatchRecord extends Omit<DispatchRequest, 'autoReturn'|'resu
   status: DispatchStatus;
   permission?: CodexDispatchPermission;
   targetJobId?: string;
+  notifyOrigin?: boolean;
+  question?: string;
+  followup?: string;
+  delivery?: {id:string;kind:string;text:string;sent?:boolean;error?:string;retryAt?:number};
   returnJobId?: string;
   returnStarted?: boolean;
   summary?: string;

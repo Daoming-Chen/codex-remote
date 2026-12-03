@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,realpath,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -43,6 +43,21 @@ test('local AGY tools derive their caller and workspace from MCP metadata and ro
   const recover=async(message,source,recoveryCwd)=>source??recoverAgyCaller(host,message,recoveryCwd);
   assert.deepEqual(await forwardAgyMcp(missing,client(project),recover),{...from,cwd:project});
   assert.equal(await forwardAgyMcp(missing,client(other),recover),undefined);
+});
+
+test('local AGY can supply an existing absolute cwd when its MCP client does not answer roots/list',async t=>{
+  const project=await mkdtemp(join(tmpdir(),'orchestrator-roots-'));
+  t.after(()=>rm(project,{recursive:true,force:true}));
+  const rootsUnavailable=async()=>{throw Error('MCP client did not answer roots/list')};
+  const frame={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'list_workers',
+    _meta:{'antigravity.google/conversation_id':'actual-chat'},arguments:{}}};
+  const invoke=async(_message,source)=>source;
+  const missing=await forwardAgyMcp(frame,rootsUnavailable,invoke);
+  assert.match(missing.result.content[0].text,/cwd/);
+  frame.params.arguments={cwd:join(project,'absent')};
+  assert.equal((await forwardAgyMcp(frame,rootsUnavailable,invoke)).result.isError,true);
+  frame.params.arguments={cwd:project};
+  assert.equal((await forwardAgyMcp(frame,rootsUnavailable,invoke)).cwd,await realpath(project));
 });
 
 async function makeOrchestrator(t,overrides={}){
@@ -243,6 +258,26 @@ test('MCP JSON-RPC server exposes 5 tools and wait_workers wakes immediately on 
   jobs.get(record(payload.dispatchId).targetJobId).status='interrupted';
   await engine.tick();
   assert.equal(record(payload.dispatchId).status,'stopped');
+});
+
+test('local AGY receives an immediate receipt and late targeted waits replay completion',async()=>{
+  let listener;
+  const record={id:randomUUID(),from,to:{agent:'codex'},status:'queued'};
+  const host={
+    dispatchLocal:async()=>record,list:()=>({records:[record]}),
+    subscribe:callback=>{listener=callback;return ()=>{listener=undefined}},
+  };
+  const call=async(name,args)=>{
+    const reply=await handleMcpJsonRpc(host,{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}},{from,localAgy:true});
+    return JSON.parse(reply.result.content[0].text);
+  };
+  assert.equal((await call('dispatch_worker',{background:true})).status,'queued');
+  assert.equal((await call('dispatch_worker',{})).dispatchId,record.id);
+  assert.equal(listener,undefined);
+  Object.assign(record,{status:'done',summary:'worker answer'});
+  const late=await call('wait_workers',{dispatchIds:[record.id],timeoutMs:0});
+  assert.equal(late.status,'done');
+  assert.equal(listener,undefined);
 });
 
 test('routeHostRpc dispatches orchestrator.* methods and rejects unknown methods',async t=>{

@@ -6,6 +6,7 @@ type Host={
  list(filter?:{id?:string;cwd?:string}):{records:DispatchRecord[]};
  dispatch(body:DispatchRequest,cli?:boolean):Promise<DispatchRecord>;
  dispatchLocal?(body:DispatchRequest):Promise<DispatchRecord>;
+ messageWorker?(id:string,text:string,from:SessionRef):Promise<unknown>;
  interrupt(id:string,params:any):Promise<unknown>;
  subscribe(listener:(record:DispatchRecord)=>void):()=>void;
 };
@@ -23,10 +24,31 @@ const tools=[
  tool('read_worker_status','Read the current worker snapshot.',{dispatchId:str},['dispatchId']),
  tool('wait_workers','Wait for a worker event.',{dispatchIds:{type:'array',items:str},timeoutMs:{type:'integer',minimum:0,maximum:60000}})
 ];
-const localTools=tools.map(definition=>({
- ...definition,inputSchema:{...definition.inputSchema,
-  properties:{...definition.inputSchema.properties,cwd:{type:'string',description:'Choose an open project directory when more than one is available.'}}}
+const localTools=[...tools,tool('message_worker','Send an answer or additional instructions to this dispatch.',{dispatchId:str,text:str},['dispatchId','text'])].map(definition=>({
+ ...definition,...(definition.name==='dispatch_worker'?{description:definition.description.replace('Returns immediately.','Returns the dispatch ID immediately. Omit workerId for a new worker. Host delivers questions and results to this conversation.')}:{}),inputSchema:{...definition.inputSchema,
+  properties:{...definition.inputSchema.properties,...(definition.name==='dispatch_worker'?{background:{type:'boolean'}}:{}),cwd:{type:'string',description:'Absolute path of the current project. Supply it when choosing among multiple roots or when the MCP client cannot answer roots/list.'}}}
 }));
+function ready(record:DispatchRecord){
+ return ['done','failed','stopped','rejected','waiting_approval','awaiting_confirm'].includes(record.status);
+}
+function waitForRecord(host:Host,visible:()=>DispatchRecord[],ids:string[]|undefined,completionOnly:boolean,signal?:AbortSignal,timeout?:number){
+ return new Promise<DispatchRecord|{timedOut:true}|{aborted:true}>(resolve=>{
+  const matches=(r:DispatchRecord)=>!ids||ids.includes(r.id);
+  const finish=(value:DispatchRecord|{timedOut:true}|{aborted:true})=>{
+   clearTimeout(timer);unsubscribe();signal?.removeEventListener('abort',abort);resolve(value);
+  };
+  const abort=()=>finish({aborted:true});
+  const timer=timeout===undefined?undefined:setTimeout(()=>finish({timedOut:true}),timeout);
+  const unsubscribe=host.subscribe(r=>{
+   if(matches(r)&&(!completionOnly||ready(r))&&visible().some(item=>item.id===r.id))finish(r);
+  });
+  signal?.addEventListener('abort',abort,{once:true});
+  if(signal?.aborted)return abort();
+  // An explicit wait can start after the completion event was committed.
+  const existing=ids&&visible().find(r=>matches(r)&&ready(r));
+  if(existing)finish(existing);
+ });
+}
 export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionRef;signal?:AbortSignal;localAgy?:true}={}){
  const id=msg?.id??null;
  const error=(code:number,message:string)=>({jsonrpc:'2.0',id,error:{code,message}});
@@ -44,20 +66,18 @@ export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionR
  if(name==='list_workers')data=records();
  else if(name==='dispatch_worker'){
  if(!context.from)throw Error('Coordinator session is required');
-  const body={...a,from:context.from,to:{cwd:context.from.cwd,agent:a.targetAgent,sessionId:a.sessionId}};
+  const {background,...args}=a;
+  if(background!==undefined&&(!context.localAgy||typeof background!=='boolean'))throw Error('Invalid background option');
+  const body={...args,from:context.from,to:{cwd:context.from.cwd,agent:a.targetAgent,sessionId:a.sessionId}};
   if(context.localAgy&&!host.dispatchLocal)throw Error('Local AGY orchestration is unavailable');
   const r=context.localAgy?await host.dispatchLocal!(body):await host.dispatch(body,true);
  data={dispatchId:r.id,workerId:r.workerId,workerSessionId:r.to.sessionId,status:r.status};
+ }else if(name==='message_worker'&&context.localAgy&&context.from&&host.messageWorker){
+ data=await host.messageWorker(a.dispatchId,a.text,context.from);
  }else if(name==='wait_workers'){
  if(a.dispatchIds!==undefined&&(!Array.isArray(a.dispatchIds)||!a.dispatchIds.every((v:unknown)=>typeof v==='string')))throw Error('Invalid dispatchIds');
  const timeout=a.timeoutMs??60000;if(!Number.isInteger(timeout)||timeout<0)throw Error('Invalid timeout');
- data=await new Promise(resolve=>{
- const finish=(value:unknown)=>{clearTimeout(timer);unsubscribe();context.signal?.removeEventListener('abort',abort);resolve(value)};
- const abort=()=>finish({aborted:true});
- const timer=setTimeout(()=>finish({timedOut:true}),Math.min(60000,timeout));
- const unsubscribe=host.subscribe(r=>{if((!a.dispatchIds||a.dispatchIds.includes(r.id))&&records().some(item=>item.id===r.id))finish(r)});
- context.signal?.addEventListener('abort',abort,{once:true});if(context.signal?.aborted)abort();
- });
+ data=await waitForRecord(host,records,a.dispatchIds,false,context.signal,Math.min(60000,timeout));
  }else if(name==='read_worker_status'||name==='interrupt_worker'){
  const record=records().find(r=>r.id===a.dispatchId);if(!record)throw Error('Unknown dispatch');
  data=name==='read_worker_status'?record:await host.interrupt(record.id,a);
@@ -71,14 +91,16 @@ export async function handleMcpJsonRpc(host:Host,msg:any,context:{from?:SessionR
 export function recoverAgyCaller(host:Host,message:any,cwd:string): SessionRef|undefined {
  const name=message?.params?.name,args=message?.params?.arguments;
  const id=name==='dispatch_worker'?args?.workerId??args?.resumeDispatchId:
-  name==='read_worker_status'||name==='interrupt_worker'?args?.dispatchId:undefined;
+  name==='wait_workers'&&Array.isArray(args?.dispatchIds)?args.dispatchIds[0]:
+  name==='message_worker'||name==='read_worker_status'||name==='interrupt_worker'?args?.dispatchId:undefined;
  if(typeof id!=='string'||!id)return;
  const record=host.list({cwd,id}).records[0];
  if(record?.coordinator==='host'&&record.from.agent==='antigravity'&&record.to.agent==='codex')return record.from;
 }
 export type McpClientRequest=(method:string,params?:object)=>Promise<unknown>;
-export async function runMcpStdio(handle:(msg:any,request:McpClientRequest)=>Promise<unknown>){
+export async function runMcpStdio(handle:(msg:any,request:McpClientRequest,signal:AbortSignal)=>Promise<unknown>){
  const pending=new Set<Promise<void>>();
+ const active=new Map<string|number,AbortController>();
  const requests=new Map<string,(response?:{result?:unknown;error?:unknown})=>void>();
  const request:McpClientRequest=(method,params={})=>new Promise((resolve,reject)=>{
   const id=randomUUID();
@@ -101,11 +123,19 @@ export async function runMcpStdio(handle:(msg:any,request:McpClientRequest)=>Pro
      requests.get(message.id)?.(message);
      return;
     }
-    response=await handle(message,request)
+    if(message.method==='notifications/cancelled'){
+     active.get(message.params?.requestId)?.abort();
+     return;
+    }
+    const controller=new AbortController();
+    if(message.id!=null)active.set(message.id,controller);
+    try{response=await handle(message,request,controller.signal)}
+    finally{if(message.id!=null)active.delete(message.id)}
    }catch(e){response={jsonrpc:'2.0',id:null,error:{code:e instanceof SyntaxError?-32700:-32603,message:String(e)}}}
  if(response!=null)process.stdout.write(JSON.stringify(response)+'\n');
  })();pending.add(task);void task.finally(()=>pending.delete(task));
  }
  for(const finish of requests.values())finish();
+ for(const controller of active.values())controller.abort();
  await Promise.all(pending);
 }

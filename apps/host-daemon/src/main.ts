@@ -16,6 +16,7 @@ import { createStandaloneCodexGateway } from './standalone-gateway.ts'
 import { createOrchestrator } from '../../../packages/orchestrator/src/coordinator.ts'
 import { createHostCodexBridge } from './orchestrator-codex.ts'
 import { listenForOrchestrator, runAgyMcp } from './orchestrator-ipc.ts'
+import { notifyDesktopAgy } from './agy-notification.ts'
 import { createHostAntigravity, createHostOrchestratorRpc } from './orchestrator-remote.ts'
 
 const defaultConfigPath = join(import.meta.dirname, 'config.json')
@@ -142,6 +143,7 @@ async function runHost(
       codexBridge,
       stateDir: cfg.dataDir,
       workerSelection: 'explicit',
+      notifyAgy: notifyDesktopAgy,
       localCodexDefaults: cfg.codex.workerDefaults??{model:'gpt-6.2-sol',effort:'medium',serviceTier:'ultrafast'},
       antigravity: createHostAntigravity(runtime,pathToFileURL(join(cfg.dataDir,'orchestrator')+'/')),
     })

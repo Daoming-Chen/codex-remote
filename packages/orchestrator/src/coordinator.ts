@@ -31,6 +31,7 @@ interface Options {
   antigravity: AcpRequest;
   stateDir: string | URL;
   onEvent?: (type:'dispatch.updated'|'policy.updated', data:DispatchRecord|DispatchPolicy)=>void;
+  notifyAgy?: (target:SessionRef, message:string)=>Promise<void>;
   interval?: number;
   workerSelection?: 'legacy'|'explicit';
   localCodexDefaults?: CodexWorkerSettings;
@@ -123,7 +124,7 @@ export class CodexAdapter implements AgentRuntimeAdapter {
 
 // All state transitions, including model-initiated dispatches, use one writer per device.
 // Stable submission IDs are committed before either adapter can contact the host.
-export async function createOrchestrator({codexBridge,antigravity,stateDir,onEvent=()=>{},interval=650,workerSelection='legacy',localCodexDefaults}: Options) {
+export async function createOrchestrator({codexBridge,antigravity,stateDir,notifyAgy,onEvent=()=>{},interval=650,workerSelection='legacy',localCodexDefaults}: Options) {
   const explicitWorkers=workerSelection==='explicit';
   const defaultPolicy: DispatchPolicy=explicitWorkers
     ? {...defaults,defaultUseGoal:false,defaultOnBusy:'queue'}
@@ -167,6 +168,10 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     onEvent(type,structuredClone(data));
   }
   const records: RecordState[]=state.records;
+  // Adopt outstanding local dispatches from the synchronous MCP implementation.
+  if(notifyAgy)for(const record of records){
+    if(record.localCaller && record.notifyOrigin===undefined && !terminal.has(record.status))record.notifyOrigin=true;
+  }
   const find=(id: string)=>records.find(r=>r.id===id);
   function bindingKey(r: RecordState){
     if(r.to.agent!=='codex')return r.to.agent+'|'+workspaceKey(r.to.cwd);
@@ -174,6 +179,9 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     return JSON.stringify([source.agent,source.sessionId,r.to.agent,workspaceKey(r.to.cwd)])
   }
   async function update(r: RecordState,changes: Partial<RecordState>) {
+    if(r.notifyOrigin && (!r.delivery || r.delivery.kind==='question') && changes.status && ['done','failed','stopped'].includes(changes.status)){
+      changes.delivery={id:randomUUID(),text:changes.summary||changes.status,kind:changes.status};
+    }
     Object.assign(r,changes,{updatedAt:Date.now()});
     if(terminal.has(r.status))r.completedAt??=r.updatedAt;
     await commit('dispatch.updated',r);
@@ -192,7 +200,7 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     requireValue(hop<=state.policy.maxHops,'已达到最大调度跳数',409);
     if(parent)requireValue(!records.some(r=>r.chainId===parent.chainId && (r.cancelRequested||['failed','stopped','rejected'].includes(r.status))), '调度链已停止',409);
     const record: RecordState={id,chainId:parent?.chainId||id,parentDispatchId:parent?.id||null,sourceJob,hop,from,to,
-      ...(localCaller?{localCaller}:{}),
+      ...(localCaller?{localCaller,notifyOrigin:!!notifyAgy}:{}),
       ...(explicitWorkers?{coordinator:'host' as const,...(to.agent==='codex'?{workerId:worker?.workerId??id}:{})}:{}),
       objective:body.objective.trim(),prompt:body.prompt,autoReturn:!localCaller&&body.autoReturn!==false,
       status:state.policy.mode==='confirm'&&!localCaller?'awaiting_confirm':'queued',createdAt:Date.now(),updatedAt:Date.now()};
@@ -293,7 +301,7 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
           throw Error('发起会话已删除、归档或不属于此项目');
         const sandbox=state.policy.codexPermission;
         const permissions=target.agent!=='codex'?{}:sandbox==='ask'?{sandbox}:{sandbox,approvalPolicy:'never'};
-        await adapter.startTurn({...target,id,prompt:returning?'委派结果\n'+r.summary:r.prompt,queue:true,...permissions,
+        await adapter.startTurn({...target,id,prompt:returning?'委派结果\n'+r.summary:r.notifyOrigin?(r.followup??r.prompt)+'\n\n如需要协调者决定，请在最终答复首行单独写 [AGY_QUESTION]，下一行写问题，然后结束本轮等待答复。':r.prompt,queue:true,...permissions,
           ...(!returning?r.codexSettings:{}),
           ...(explicitWorkers&&!returning&&r.from.agent==='antigravity'&&target.agent==='codex'?{allowProjectRegistration:true}:{})});
       } catch(error) {const e=runtimeError(error);if(e.code==='SESSION_BUSY')return;throw e}
@@ -327,6 +335,18 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
       const liveActivity=String(last?.title??last?.command??last?.type??'').split(/\r?\n/)[0].slice(0,240)||null;
       if(liveActivity!==r.liveActivity||JSON.stringify(changedFiles)!==JSON.stringify(r.changedFiles)||nextGoal!==r.goalStatus)
         await update(r,{liveActivity,changedFiles,goalStatus:nextGoal});
+      if(r.notifyOrigin && job.status==='done' && /^\[AGY_QUESTION\]\r?\n/.test(job.answer??job.text??'')){
+        const question=(job.answer??job.text??'').split(/\r?\n/).slice(1).join('\n').trim();
+        if(question){
+          if(hasGoal()&&sessionId&&nextGoal==='active'&&codexBridge.pauseGoal)await codexBridge.pauseGoal(sessionId);
+          await update(r,{question,delivery:{id:randomUUID(),kind:'question',text:question}});
+          return;
+        }
+      }
+      if(r.notifyOrigin && job.status==='done' && ['failed','cancelled','blocked','budget_limited','usage_limited'].includes(nextGoal??'') && !hostGoal?.running){
+        await update(r,{status:nextGoal==='cancelled'?'stopped':'failed',summary:job.answer||job.text||String(nextGoal),approval:null});
+        return;
+      }
       if(job.status==='done'&&hasGoal()&&(!goalTerminal.has(goalStatus(hostGoal?.status)??'')||hostGoal?.running)){
         if(r.status!=='running'||r.approval)await update(r,{status:'running',approval:null});
         return;
@@ -351,6 +371,18 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
   async function tick() {
     for(const {id} of [...records]) {
       const r=find(id);if(!r)continue;
+      if(r.delivery && !r.delivery.sent && notifyAgy && (r.delivery.retryAt??0)<=Date.now()){
+        const delivery=r.delivery;
+        try {
+          await notifyAgy(r.from,JSON.stringify({dispatchId:r.id,messageId:delivery.id,type:delivery.kind,
+            text:delivery.text,...(delivery.kind==='question'?{replyTool:'message_worker'}:{})}));
+          await update(r,{delivery:{...delivery,sent:true,error:undefined}});
+        }catch(error){
+          if(runtimeError(error).code==='STATE_WRITE')throw error;
+          await update(r,{delivery:{...delivery,error:runtimeError(error).message,retryAt:Date.now()+30000}});
+        }
+      }
+      if(r.question&&!terminal.has(r.status)&&!r.cancelRequested)continue;
       if(terminal.has(r.status)||r.status==='awaiting_confirm')continue;
       try {
         if(!r.targetJobId) {
@@ -386,7 +418,7 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
     if(closed||!interval||timer)return;
     timer=setTimeout(async()=>{
       try {await serialized(tick)}catch(error){const e=runtimeError(error);console.error('Orchestrator:',e.message)}
-      timer=undefined;if(records.some(r=>!terminal.has(r.status)&&r.status!=='awaiting_confirm'))schedule();
+      timer=undefined;if(records.some(r=>r.delivery&&!r.delivery.sent||!terminal.has(r.status)&&r.status!=='awaiting_confirm'))schedule();
     },interval);
     timer.unref();
   }
@@ -399,6 +431,20 @@ export async function createOrchestrator({codexBridge,antigravity,stateDir,onEve
           (!key||workspaceKey(b.cwd)===key)).map(([,b])=>b)});
     },
     subscribe(listener:(record:DispatchRecord)=>void){listeners.add(listener);return ()=>{listeners.delete(listener)}},
+    messageWorker(id:string,text:string,from:SessionRef){return serialized(async()=>{
+      const r=find(id);
+      requireValue(r?.localCaller && r.from.sessionId===from.sessionId && from.agent==='antigravity' &&
+        workspaceKey(r.from.cwd)===workspaceKey(from.cwd),'找不到当前会话的派单',404);
+      requireValue(typeof text==='string' && text.trim() && Buffer.byteLength(text)<=12000,'消息须在 12 KB 内');
+      requireValue(!terminal.has(r.status)&&!r.cancelRequested,'派单已结束，请用 workerId 续派',409);
+      if(r.question && r.to.sessionId){
+        await update(r,{question:undefined,delivery:undefined,followup:text,targetJobId:randomUUID(),goalAttempted:false,goalStatus:null,status:'running'});
+      }else{
+        requireValue(r.targetJobId && codexBridge.steerTurn,'Worker 尚未开始接收补充要求',409);
+        await codexBridge.steerTurn(r.targetJobId,text);
+      }
+      schedule();return {dispatchId:id,accepted:true};
+    })},
     interrupt(id:string,options:{mode?:'interrupt'|'steer';redirectPrompt?:string;reason?:string}={}){return serialized(async()=>{
       const r=find(id);requireValue(r&&!terminal.has(r.status),'委派已结束或不存在',409);
       requireValue(!options.mode||['interrupt','steer'].includes(options.mode),'无效中断模式');
