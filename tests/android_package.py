@@ -56,6 +56,9 @@ export async function listReceiverDevices(){
  return [{deviceId:'preview-fixture',name:'预览主机',online:true},{deviceId:'daemon-fixture',name:'命令测试主机',online:true}]
 }
 const goalThread='00000000-0000-4000-8000-000000000030';
+const chat={id:'00000000-0000-4000-8000-000000000040',cwd:'/android-chat',turns:[]};
+const androidSource='本条消息由用户通过 CodexRemote Android 客户端远程发送，当前 Codex 会话运行在已配对的主机上。';
+let steerCalls=0;
 let goal=null,started=false,settingsAttempt=0;
 export async function openRemote(){if(boundDevice==='daemon-fixture')return {};return {
  nativeCall:async(method,params)=>{
@@ -65,8 +68,26 @@ export async function openRemote(){if(boundDevice==='daemon-fixture')return {};r
       throw Error('invalid binary staging request');
     return {complete:true,root:'/project',offset:5,size:5,name:params.name,path:'/project/.codex-upload-'+params.id+'/'+params.name}
   }
-  if(method==='project/list')return {data:[{id:'project',roots:['/project']}]};
+  if(method==='project/list')return {data:[{id:'project',roots:['/project']},{id:'android-chat',roots:[chat.cwd]}]};
   if(method==='thread/list')return {data:[{id:goalThread,cwd:'/project'}]};
+  if(method==='thread/start'&&params.cwd===chat.cwd)return {thread:chat};
+  if(params.threadId===chat.id){
+    if(method==='thread/read'||method==='thread/resume')return {thread:chat};
+    if(method==='turn/start'){
+      const expected=chat.turns.length===0
+        ? [{type:'text',text:'First message\\n\\n'+androidSource}]
+        : [{type:'text',text:androidSource},{type:'image',mediaType:'image/png',data:'iVBORw0KGgo='}];
+      if(JSON.stringify(params.input)!==JSON.stringify(expected))throw Error('wrong Android turn input');
+      const turn={id:crypto.randomUUID(),status:chat.turns.length===0?'completed':'inProgress',items:[]};
+      chat.turns.push(turn);return {turn};
+    }
+    if(method==='turn/steer'){
+      const turn=chat.turns.at(-1);
+      if(++steerCalls!==1||params.expectedTurnId!==turn.id||params.input.length!==1||
+        params.input[0].text!=='Follow-up\\n\\n'+androidSource)throw Error('wrong or repeated Android steer input');
+      turn.status='completed';return {turnId:turn.id};
+    }
+  }
   if(method==='thread/start'){
     if(started)throw Error('duplicate thread creation');
     started=true;return {thread:{id:goalThread,cwd:'/project'}}
@@ -111,7 +132,7 @@ export async function openRemote(){if(boundDevice==='daemon-fixture')return {};r
   return {url:'http://dsh-'+'a'.repeat(48)+'.localhost:41000/'}
  }
 }}
-export async function requireReceiverIdentity(){throw Object.assign(Error('offline fixture'),{code:'REMOTE_NOT_PAIRED'})}
+export async function requireReceiverIdentity(){if(boundDevice!=='preview-fixture')throw Object.assign(Error('offline fixture'),{code:'REMOTE_NOT_PAIRED'})}
 """,encoding='utf-8')
   child=subprocess.Popen([os.environ.get('TEST_NODE','node'),str(app/'embedded.mjs')],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
   try:
@@ -192,6 +213,29 @@ export async function requireReceiverIdentity(){throw Object.assign(Error('offli
      with urllib.request.urlopen(req) as response:return response.status,json.load(response)
     except urllib.error.HTTPError as error:return error.code,json.load(error)
    origin=url.rstrip('/')
+   chat_api=url+'devices/'+scope+'/api/'
+   def chat_post(path,payload):
+    req=urllib.request.Request(chat_api+path,data=json.dumps(payload).encode(),
+     headers={**headers,'Origin':origin,'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=6) as response:return json.load(response)
+   def await_chat(job_id,status):
+    until=time.monotonic()+6
+    while time.monotonic()<until:
+     with urllib.request.urlopen(urllib.request.Request(chat_api+'turn/'+job_id,headers=headers),timeout=6) as response:
+      job=json.load(response)
+     if job['status']==status:return job
+     assert job['status']!='error',job
+     time.sleep(.05)
+    raise AssertionError(job)
+   first=chat_post('turn',{'id':'00000000-0000-4000-8000-000000000041','prompt':'First message',
+    'cwd':'/android-chat','sandbox':'remote-workspace'})
+   first=await_chat(first['id'],'done')
+   second=chat_post('turn',{'id':'00000000-0000-4000-8000-000000000042','prompt':'','expectedThread':first['thread'],
+    'images':['data:image/png;base64,iVBORw0KGgo='],'sandbox':'remote-workspace'})
+   second=await_chat(second['id'],'waiting')
+   steer={'request':'00000000-0000-4000-8000-000000000043','turn':second['turn'],'text':'Follow-up'}
+   for _ in range(2):assert chat_post('thread-steer/'+first['thread'],steer)=={'turn':second['turn']}
+   await_chat(second['id'],'done')
    def change_goal(payload):
     req=urllib.request.Request(url+'devices/'+scope+'/api/thread-goal',data=json.dumps(payload).encode(),
      headers={**headers,'Origin':origin,'Content-Type':'application/json'})
@@ -264,5 +308,5 @@ export async function requireReceiverIdentity(){throw Object.assign(Error('offli
     except urllib.error.HTTPError as e:assert e.code==403
     with urllib.request.urlopen(urllib.request.Request(url+endpoint,headers={'Cookie':'receiver=isolated-cookie'})) as response:
      assert response.status==200
-   print('APK contents, authorization handoff, loopback listener, protected routes and daemon command replay verified')
+   print('APK contents, authorization handoff, loopback listener, protected routes, daemon replay and Android Codex message context verified')
   finally:child.terminate();child.wait()

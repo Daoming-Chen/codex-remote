@@ -762,6 +762,11 @@ async function firstDirectoryPage(){
   // Each HTTP response adds locally running threads to its own list.
   return {...page,items:[...page.items]}
 }
+function androidChatText(text){
+  if(process.env.CODEX_RECEIVER_UI!=='android')return text;
+  const source='本条消息由用户通过 CodexRemote Android 客户端远程发送，当前 Codex 会话运行在已配对的主机上。';
+  return text?text+'\n\n'+source:source
+}
 function turnInput(text,images){
   return images.length?JSON.stringify([...(text?[{type:'text',text}]:[]),...images.map(url=>({type:'image',url}))]):text
 }
@@ -773,7 +778,7 @@ function nativeInput(prompt,structured){
     return {type:'image',mediaType:item.url.slice(5,item.url.indexOf(';')),data:item.url.slice(comma+1)}
   })
 }
-async function nativeSteer(call,thread,turn,request,text,images){
+async function nativeSteer(call,thread,turn,request,text,images,{androidChat=false}={}){
   const input=nativeInput(turnInput(text,images),images.length>0);
   if(input.length>16)throw Error('单次输入最多支持 16 项');
   const hash=createHash('sha256').update(JSON.stringify([thread,turn,input])).digest('hex');
@@ -786,7 +791,8 @@ async function nativeSteer(call,thread,turn,request,text,images){
     if(!existing.accepted)throw Error('主机尚未确认此前的补充要求，请核对聊天记录');
     return
   }
-  try{await call('turn/steer',{threadId:thread,expectedTurnId:turn,input})}
+  const outgoing=androidChat?nativeInput(turnInput(androidChatText(text),images),images.length>0):input;
+  try{await call('turn/steer',{threadId:thread,expectedTurnId:turn,input:outgoing})}
   catch(error){
     if(error.code==='CODEX_THREAD_NOT_ALLOWED')await unlink(receipt);
     throw error
@@ -1397,7 +1403,7 @@ async function interruptCodex(id) {
   return {id}
 }
 
-async function submitCodex(body,verifiedWorkspace=false) {
+async function submitCodex(body,{verifiedWorkspace=false,androidChat=false}={}) {
   const {id,prompt,parent,expectedThread,cwd,projectId,model,effort,serviceTier,collaborationMode,approvalPolicy="never",sandbox="read-only",images=[]}=body;
   if(!['never','untrusted'].includes(approvalPolicy))throw apiError(400,'无效审批策略');
   if(collaborationMode!=null&&!['plan','default'].includes(collaborationMode))throw apiError(400,'无效的协作模式');
@@ -1439,7 +1445,7 @@ async function submitCodex(body,verifiedWorkspace=false) {
     if(serviceTier!=null&&serviceTier!=='default'&&!selected.serviceTiers?.some(t=>t.id===serviceTier))throw apiError(400,'该模型不支持所选服务档位')
   }
   const job={id,status:'preparing',backend:'daemon',imageSteer:true,created:Date.now(),title:prompt.trim().split('\n')[0].slice(0,85),cwd:project||null,selection:{model,effort,serviceTier,sandbox,approvalPolicy,collaborationMode,projectId:previous?null:projectId,structuredInput:images.length>0}};
-  const input=turnInput(prompt,images);
+  const input=turnInput(androidChat?androidChatText(prompt):prompt,images);
   if(!await persistSubmission(job,input,previous))return {id,created:false};
   if(!previous)freshInputs.set(id,{text:prompt,images});
   if(!busy.has(id)){busy.add(id);void work(job,input,previous,true)}
@@ -1508,7 +1514,7 @@ if(deviceId)orchestrator=await createOrchestrator({
         if(!catalog.canSetReviewer)sandbox=catalog.hostPermissions?'host-default':'remote-workspace';
       }
       return submitCodex({id,cwd,expectedThread:sessionId,prompt,model,effort,serviceTier,
-        projectId:knownProjectIds.has(projectId)?projectId:null,sandbox,approvalPolicy},true)
+        projectId:knownProjectIds.has(projectId)?projectId:null,sandbox,approvalPolicy},{verifiedWorkspace:true})
     },
     async steerTurn(id,prompt){
       const job=await codexStatus(id);
@@ -2248,7 +2254,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       if(images.length&&job&&!job.imageSteer)return json(409,{error:'此任务由旧版客户端启动，图片可随下一轮发送'});
       const native=deviceId&&(await openRemote()).nativeCall;
       if(native){
-        try{await nativeSteer(native,shared?id:job.thread,turn,request,text,images)}
+        try{await nativeSteer(native,shared?id:job.thread,turn,request,text,images,{androidChat:true})}
         catch(error){
           if(error.code==='CODEX_THREAD_NOT_ALLOWED')return json(403,{error:'主机当前未允许访问此聊天，补充要求仍保留在输入框中'});
           if(error.code==='CODEX_THREAD_BUSY')return json(409,{error:'其他连接正在操作本轮，请核对主机状态'});
@@ -2265,7 +2271,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       const dir=shared?directory(turn)+'-steer':directory(id);
       const driver=shared?await runtimeDriver():dir+'/turn.py';
       if(shared)await readRemote('umask 077; (mkdir -m 700 '+dir+' || (test -O '+dir+' && test -d '+dir+' && test ! -L '+dir+')) && echo READY').then(reply=>{if(!reply.endsWith('READY'))throw Error('主机未确认补充要求目录')});
-      const bytes=Buffer.from(turnInput(text,images)),digest=createHash('sha256').update(bytes).digest('hex');
+      const bytes=Buffer.from(turnInput(androidChatText(text),images)),digest=createHash('sha256').update(bytes).digest('hex');
       if(!await uploadSteerInput(dir,request,digest,bytes))return json(503,{error:'主机未确认收到补充要求'});
       const reply=JSON.parse(await readRemote('timeout 35 python3 '+driver+' --steer '+(shared?id:job.thread)+' '+turn+' '+request+' '+digest+(shared?' '+(images.length?'images':'text')+' '+dir:images.length?' images':'')));
       if(reply.turn!==turn)return json(409,{error:reply.error?.message||'主机未确认补充要求'});
@@ -2308,7 +2314,7 @@ export async function handleRequest(req,res,deviceName='所选设备'){
       if(req.headers.origin!==origin || req.headers['content-type']!=='application/json')return json(403,{error:'无效请求来源'});
       const chunks=[];let length=0;
       for await(const chunk of req){length+=chunk.length;if(length>maxInlineMessageBytes)return json(413,{error:'消息过长'});chunks.push(chunk)}
-      const result=await submitCodex(JSON.parse(Buffer.concat(chunks)));
+      const result=await submitCodex(JSON.parse(Buffer.concat(chunks)),{androidChat:true});
       return json(result.created?202:200,{id:result.id})
     }
     const id=req.url?.split('/')[3];
